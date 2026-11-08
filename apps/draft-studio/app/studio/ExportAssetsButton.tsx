@@ -9,7 +9,10 @@ export default function ExportAssetsButton({ projectId, disabled }: { projectId:
       const response = await fetch(`/api/studio/projects/${encodeURIComponent(projectId)}/assets/export${collection ? `?collection=${collection}` : ""}`);
       if (!response.ok) { const result = await response.json(); throw new Error(result.error || "素材导出失败，请重试。"); }
       const url = URL.createObjectURL(await response.blob()), link = document.createElement("a");
-      link.href = url; link.download = `${collection === "article" ? "图文素材" : collection === "video" ? "视频素材" : "作品素材"}-${projectId}.zip`; document.body.append(link); link.click(); link.remove();
+      const encodedName = response.headers.get("content-disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+      let filename = "素材.zip";
+      if (encodedName) { try { filename = decodeURIComponent(encodedName); } catch { /* Keep the safe fallback. */ } }
+      link.href = url; link.download = filename; document.body.append(link); link.click(); link.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
     } catch (error) { setError((error as Error).message); }
     finally { setBusy(false); }

@@ -5023,7 +5023,7 @@ async function generateDraftContentTask(draftId: string, channels: ContentChanne
           ? "本篇使用同一组证据的人文镜头，不能改事实或另造素材：先从原文中具体的人的动作、选择、信任、代价或关系变化切入，再解释背后的机制和价值冲突。哲学概念只能在确有解释力时使用；若证据不足以支撑人的处境，不要补造个人经历，也不要把技术分析包装成哲学抒情，宁可把篇幅收回到可核实的人与机制，结尾落到读者可辨认的选择。"
           : "";
       const videoSkill = channel === "video" ? await readFile(videoSkillPath, "utf8") : "";
-      const editorial = `${videoSkill} ${editorialRules} ${deepInquiryRules} ${writingMethodPrompt({ title: topic.title, direction: topic.direction, channel })} 内容方向限于 ${directionNames}。${topicFocusRules} ${angleRule} 先产出创作卡，再据此写正文。${platformRule} 注意解释技术或商业机制、人的激励、反方与边界。没有用户提供的真实个人经历时，voiceAnchor 必须写“待补充：请加入一段你亲自观察到的细节”，不得虚构。creativeBrief 必须回答：读者默认相信什么（commonBelief）、哪条有证据约束的反常识判断值得争辩（counterAngle）、情绪从哪里走到哪里（emotionalArc）、哪类读者会在这里看到自己（readerMirror）、来源中可核实的具体场景/动作/数字（sceneAnchor）、作者自己的真实态度或观察（voiceAnchor）、起（opening）、承（development）、转（turn）、合（landing）、不超过40字的可截图句（shareLine）。title依据选题和资料为当前渠道重新创作，具体、准确、有吸引力；小红书标题尽量精炼，其他渠道按平台适度精炼，不截断语义；coverTitle是独立封面短标题，不超过30字，保留关键判断，不要照抄长文章标题。只返回 JSON 对象，字段为 title, coverTitle, body, audience, readerValue, tags, visualBrief, paperQuestion, paperMethod, paperFindings, paperLimits, creativeBrief, wechatSummary。其中 wechatSummary 写不超过120字的发布摘要。其中 paperQuestion 写核心问题，paperMethod 写证据与机制，paperFindings 写关键变化，paperLimits 写边界、反证与未知；不要机械复述论文。`;
+      const editorial = `${videoSkill} ${editorialRules} ${deepInquiryRules} ${writingMethodPrompt({ title: topic.title, direction: topic.direction, channel })} 内容方向限于 ${directionNames}。${topicFocusRules} ${angleRule} 先产出创作卡，再据此写正文。${platformRule} 注意解释技术或商业机制、人的激励、反方与边界。没有用户提供的真实个人经历时，voiceAnchor 必须写“待补充：请加入一段你亲自观察到的细节”，不得虚构。creativeBrief 必须回答：读者默认相信什么（commonBelief）、哪条有证据约束的反常识判断值得争辩（counterAngle）、情绪从哪里走到哪里（emotionalArc）、哪类读者会在这里看到自己（readerMirror）、来源中可核实的具体场景/动作/数字（sceneAnchor）、作者自己的真实态度或观察（voiceAnchor）、起（opening）、承（development）、转（turn）、合（landing）、不超过40字的可截图句（shareLine）。title先评估选题标题：准确、贴合正文且有吸引力时通常沿用；传播吸引力、读者理解、正文重点或事实范围有明显改进空间时可重新拟定，保持具体、准确、有吸引力，不为改而改；小红书标题尽量精炼，其他渠道按平台适度精炼，不截断语义；coverTitle是独立封面短标题，不超过30字，保留关键判断，不要照抄长文章标题。只返回 JSON 对象，字段为 title, coverTitle, body, audience, readerValue, tags, visualBrief, paperQuestion, paperMethod, paperFindings, paperLimits, creativeBrief, wechatSummary。其中 wechatSummary 写不超过120字的发布摘要。其中 paperQuestion 写核心问题，paperMethod 写证据与机制，paperFindings 写关键变化，paperLimits 写边界、反证与未知；不要机械复述论文。`;
       const context = JSON.stringify({
         topic,
         knowledgeGraph: knowledgeContext,
@@ -5105,7 +5105,7 @@ async function generateDraftContentTask(draftId: string, channels: ContentChanne
       const appRoot = process.cwd();
       const reviewed = await reviewAndRepair({
         appRoot, runtimeRoot: path.join(home, "runtime"),
-        context: { channel, selection, topicTitle: topic.title, knowledgeContext, sources, rules: platformRule, titlePolicy: "选题标题供参考；若存在事实或范围失真，可以修订候选标题，保留主题和证据边界。" },
+        context: { channel, selection, topicTitle: topic.title, knowledgeContext, sources, rules: platformRule, titlePolicy: "选题标题是文章标题的优先候选：准确、贴合正文且有吸引力时通常沿用；传播吸引力、读者理解、正文重点或事实范围有明显改进空间时可调整，保持主题和证据边界。" },
         candidate: channelDraft,
         validate: value => {
           const checked = draftResponseSchema.parse(value);
@@ -6112,8 +6112,8 @@ app.post("/drafts/:id/rewrite", async (c) => {
       : channelWritingRule(draft.channel);
   const methodRule = deepInquiryRules + writingMethodPrompt({ title: topic?.title || draft.title, direction: topic?.direction, channel: draft.channel }) + (draft.channel === "video" ? "另用 wechatSummary 字段返回不超过120字的视频发布摘要。" : "");
   const prompt = briefReady
-    ? `${editorialRules} ${methodRule} ${platformRule} 请严格按下面的创作卡重写正文，不改变核心事实和判断。创作卡是作者已经确认的骨架，正文只能把它写成立体、自然、可读的内容；事实、引语、数字和个人经历均引用输入材料，不得补造。为当前渠道创作准确、有吸引力的标题，保留原选题事实与范围，小红书标题尽量精炼。只返回 JSON 对象，字段为 title, coverTitle, body, audience, readerValue, tags, visualBrief, paperQuestion, paperMethod, paperFindings, paperLimits, creativeBrief；creativeBrief 原样返回，不得擅自改动。paperQuestion 写核心问题，paperMethod 写证据与机制，paperFindings 写关键变化，paperLimits 写边界、反证与未知。`
-    : `${editorialRules} ${methodRule} ${platformRule} 当前渠道还没有完整创作卡。请先根据选题、资料和图谱重新生成完整的创作卡，再据此产出该渠道版本。事实、数字、引语和个人经历只能来自输入资料，缺失时写“待补充”，不得补造。为当前渠道创作准确、有吸引力的标题，保留原选题事实与范围，小红书标题尽量精炼。只返回 JSON 对象，字段为 title, coverTitle, body, audience, readerValue, tags, visualBrief, paperQuestion, paperMethod, paperFindings, paperLimits, creativeBrief；creativeBrief 必须完整。paperQuestion 写核心问题，paperMethod 写证据与机制，paperFindings 写关键变化，paperLimits 写边界、反证与未知。`;
+    ? `${editorialRules} ${methodRule} ${platformRule} 请严格按下面的创作卡重写正文，不改变核心事实和判断。创作卡是作者已经确认的骨架，正文只能把它写成立体、自然、可读的内容；事实、引语、数字和个人经历均引用输入材料，不得补造。先评估选题标题，准确、贴合正文且有吸引力时通常沿用；传播吸引力、读者理解、正文重点或事实范围有明显改进空间时可调整，保持事实与范围，小红书标题尽量精炼。只返回 JSON 对象，字段为 title, coverTitle, body, audience, readerValue, tags, visualBrief, paperQuestion, paperMethod, paperFindings, paperLimits, creativeBrief；creativeBrief 原样返回，不得擅自改动。paperQuestion 写核心问题，paperMethod 写证据与机制，paperFindings 写关键变化，paperLimits 写边界、反证与未知。`
+    : `${editorialRules} ${methodRule} ${platformRule} 当前渠道还没有完整创作卡。请先根据选题、资料和图谱重新生成完整的创作卡，再据此产出该渠道版本。事实、数字、引语和个人经历只能来自输入资料，缺失时写“待补充”，不得补造。先评估选题标题，准确、贴合正文且有吸引力时通常沿用；传播吸引力、读者理解、正文重点或事实范围有明显改进空间时可调整，保持事实与范围，小红书标题尽量精炼。只返回 JSON 对象，字段为 title, coverTitle, body, audience, readerValue, tags, visualBrief, paperQuestion, paperMethod, paperFindings, paperLimits, creativeBrief；creativeBrief 必须完整。paperQuestion 写核心问题，paperMethod 写证据与机制，paperFindings 写关键变化，paperLimits 写边界、反证与未知。`;
   const context = JSON.stringify({
     topic,
     brief,

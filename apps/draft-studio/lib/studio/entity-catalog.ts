@@ -1,5 +1,5 @@
 import type { StudioRepository } from "./repository";
-import { validateEvidence, type EvidenceRef } from "./domain";
+import { validateEvidence, type DocumentVersion, type EvidenceRef } from "./domain";
 
 export const entityCategories = ["公司", "AI 产品", "AI 术语", "开源项目", "人物", "模型", "机构", "其他"] as const;
 export function entityCategory(raw: string): string {
@@ -24,9 +24,16 @@ export function validEntityEvidence(repo: StudioRepository, refs: EvidenceRef[] 
 /** Mirrors Wiki name normalization without rewriting existing IDs or references. */
 export function entityCatalog(repo: StudioRepository) {
   const groups = new Map<string, { ids: string[]; name: string; type: string; evidence: EvidenceRef[] }>();
+  const documents = new Map<string, DocumentVersion | undefined>(), deleted = new Map<string, boolean>();
+  const lookup = (id: string) => { if (!documents.has(id)) documents.set(id, repo.get<DocumentVersion>("document_version", id)?.data); return documents.get(id); };
   for (const record of repo.scan<CatalogEntity>("knowledge_entity")) {
     const identity = entityIdentity(record.data.name || record.id), previous = groups.get(identity);
-    const evidence = validEntityEvidence(repo, record.data.evidence);
+    const evidence = (record.data.evidence ?? []).filter(ref => {
+      if (!ref) return false;
+      if (!deleted.has(ref.documentId)) deleted.set(ref.documentId, repo.isDeleted("document", ref.documentId));
+      if (deleted.get(ref.documentId)) return false;
+      try { validateEvidence(repo, ref, lookup); return true; } catch { return false; }
+    });
     if (previous) { previous.ids.push(record.id); previous.evidence.push(...evidence); if (entityCategory(previous.type) === "其他") previous.type = record.data.type; }
     else groups.set(identity, { ids: [record.id], name: record.data.name || record.id, type: record.data.type || "", evidence });
   }

@@ -256,8 +256,8 @@ studio.get("/projects/:id/evidence", c => {
 });
 studio.get("/projects/:id/assets", c => c.json(studioRepository().projectAssets(c.req.param("id"), { ...paging(new URL(c.req.url)), view: z.enum(["images", "video", "files"]).optional().parse(c.req.query("view")), category: z.enum(categoryKeys).optional().parse(c.req.query("category")), collection: z.enum(["article", "video"]).optional().parse(c.req.query("collection")), scope: z.enum(["current", "history"]).optional().parse(c.req.query("scope")), revision: c.req.query("revision") !== undefined ? z.coerce.number().int().nonnegative().parse(c.req.query("revision")) : undefined })));
 studio.get("/projects/:id/assets/export", async c => {
-  const id = c.req.param("id"), { bytes, revision } = await exportProjectAssets(studioRepository(), service().artifacts, id, z.enum(["article", "video"]).optional().parse(c.req.query("collection")));
-  return new Response(new Uint8Array(bytes), { headers: { "content-type": "application/zip", "content-disposition": `attachment; filename="Draft-Studio-${id}-v${revision}.zip"`, "content-length": String(bytes.byteLength), "x-content-type-options": "nosniff" } });
+  const id = c.req.param("id"), { bytes, filename } = await exportProjectAssets(studioRepository(), service().artifacts, id, z.enum(["article", "video"]).optional().parse(c.req.query("collection")));
+  return new Response(new Uint8Array(bytes), { headers: { "content-type": "application/zip", "content-disposition": `attachment; filename="assets.zip"; filename*=UTF-8''${encodeURIComponent(filename).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)}`, "content-length": String(bytes.byteLength), "x-content-type-options": "nosniff" } });
 });
 studio.get("/research", c => {
   const repo = studioRepository(), page = repo.list("research", paging(new URL(c.req.url)));

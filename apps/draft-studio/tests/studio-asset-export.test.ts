@@ -5,7 +5,7 @@ import path from "node:path";
 import JSZip from "jszip";
 import { StudioRepository } from "../lib/studio/repository";
 import { StudioArtifacts } from "../lib/studio/artifacts";
-import { exportProjectAssets } from "../lib/studio/asset-export";
+import { assetArchiveFilename, exportProjectAssets } from "../lib/studio/asset-export";
 
 test("export includes every current page, groups types and excludes old/foreign assets", async () => {
   const home = await mkdtemp(path.join(tmpdir(), "studio-export-")), repo = new StudioRepository(path.join(home, "db.sqlite")), artifacts = new StudioArtifacts(home, repo);
@@ -123,11 +123,20 @@ test("export flattens media folders and uses clean role names with numeric dupli
       if(collection!=="video"){
         expect(zip.file("图文素材/封面.png")).not.toBeNull();
         expect(zip.file("图文素材/封面2.png")).not.toBeNull();
-        expect(zip.file("图文素材/封面3.jpg")).not.toBeNull();
+        expect(zip.file("图文素材/公众号封面.jpg")).not.toBeNull();
         expect(zip.file("图文素材/正文.md")).not.toBeNull();
       }
       const manifest=JSON.parse(await zip.file("素材清单.json")!.async("string"));
       expect(manifest.assets).toHaveLength(collection==="video"?4:collection==="article"?5:9);
     }
   } finally {repo.close();await rm(home,{recursive:true,force:true});}
+});
+
+
+test("archive filename preserves the title and handles filesystem restrictions", () => {
+  expect(assetArchiveFilename("AI：改变世界？/2026", "article")).toBe("AI：改变世界？_2026-图文素材.zip");
+  expect(assetArchiveFilename('  A<>:"/\\|?*\n.  ', "video")).toBe("A__________-视频素材.zip");
+  expect(assetArchiveFilename("CON.txt")).toBe("_CON.txt-素材.zip");
+  expect(assetArchiveFilename("... ")).toBe("未命名作品-素材.zip");
+  expect(new TextEncoder().encode(assetArchiveFilename("故事😀".repeat(200))).length).toBeLessThanOrEqual(220);
 });

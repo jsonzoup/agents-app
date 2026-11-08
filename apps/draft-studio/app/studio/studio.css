@@ -46,3 +46,11 @@
 
 .ds-work-record{gap:12px}.ds-shell button.ds-work-record-main{display:flex;flex:1;min-width:0;justify-content:space-between;text-align:left;border:0;background:transparent;padding:10px 4px}.ds-work-record-main>div{min-width:0}.ds-result-link{display:inline-flex;align-items:center;gap:5px;white-space:nowrap;color:var(--ds-blue)!important;font-size:13px;padding:8px}.ds-work-record-main .ds-record-preview{overflow-wrap:anywhere}@media(max-width:767px){.ds-work-record{align-items:flex-start;flex-wrap:wrap}.ds-shell button.ds-work-record-main{flex-basis:100%}.ds-result-link{margin-left:auto}}
 .ds-topic-articles{position:relative}.ds-topic-articles summary{cursor:pointer;border:1px solid var(--ds-border);border-radius:9px;background:white;padding:7px 12px;list-style:none}.ds-topic-articles summary::-webkit-details-marker{display:none}.ds-topic-articles>div{position:absolute;z-index:8;left:0;top:100%;min-width:220px;max-width:min(360px,80vw);background:white;border:1px solid var(--ds-border);border-radius:9px;box-shadow:0 10px 30px #1a2c4b22;padding:6px}.ds-shell .ds-topic-articles a{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px;border-radius:6px}.ds-shell .ds-topic-articles a:hover{background:#f2f5fb}
+
+/* Keep list actions and status labels aligned, including wrapped rows. */
+.ds-actions{align-items:center}.ds-actions>.ds-link-button{margin-top:0}.ds-list-row{align-items:center}.ds-actions>.ds-tag{align-self:center}.ds-topic-articles summary{display:flex;align-items:center;min-height:39px}
+
+/* Approximate the wide cover crop shown in the WeChat account feed. */
+.ds-preview-wechat .ds-preview-article-cover img{display:block;aspect-ratio:2.35 / 1;object-fit:cover;object-position:center}
+
+.ds-preview-toutiao .ds-preview-article-cover img{display:block;aspect-ratio:2.36 / 1;object-fit:cover;object-position:center}

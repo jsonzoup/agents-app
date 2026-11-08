@@ -154,3 +154,24 @@ test("generated images are compressed near one MiB with accurate stored dimensio
  const server=createServer(async(req,res)=>{for await(const _ of req){}res.setHeader("content-type","application/json");res.end(JSON.stringify({data:[{b64_json:png.toString("base64")}]}));});await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
  try{const settings=new StudioSettings(home),assets=new StudioArtifacts(home,repo),media=new StudioMedia(repo,assets,settings);await settings.save({image:{apiKey:"fixture",model:"gpt-image-2",url:`http://127.0.0.1:${(server.address() as {port:number}).port}`}});repo.put("project","p",{title:"fixture"},0);const result=await media.image({projectId:"p",sessionId:"draft-image-size",contentRevision:1,prompt:"fixture",role:"cover",size:"1536x1024"},{signal:new AbortController().signal,submitting:()=>{},checkpoint:()=>{}});const saved=await assets.read(result.assetId),meta=await sharp(saved.bytes).metadata();expect(saved.bytes.length).toBeLessThanOrEqual(1024*1024);expect("width" in result && result.width).toBe(meta.width);expect("height" in result && result.height).toBe(meta.height);expect(saved.asset.data.width).toBe(meta.width);expect(saved.asset.data.mime).toBe("image/png");}finally{await new Promise<void>(resolve=>server.close(()=>resolve()));repo.close();await rm(home,{recursive:true,force:true});}
 }, 30000);
+
+
+test("landscape cover is saved as a wide account-feed crop without changing other image formats", async () => {
+  const home=await mkdtemp(path.join(tmpdir(),"draft-cover-ratio-")), repo=new StudioRepository(path.join(home,"db.sqlite"));
+  const png=await sharp({create:{width:600,height:400,channels:3,background:"white"}}).png().toBuffer();
+  let prompt="";
+  const server=createServer(async(req,res)=>{let body="";for await(const chunk of req) body+=chunk;prompt=JSON.parse(body).prompt;res.setHeader("content-type","application/json");res.end(JSON.stringify({data:[{b64_json:png.toString("base64")}]}));});
+  await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
+  try {
+    const settings=new StudioSettings(home), assets=new StudioArtifacts(home,repo), media=new StudioMedia(repo,assets,settings);
+    await settings.save({image:{apiKey:"fixture",model:"gpt-image-2",url:`http://127.0.0.1:${(server.address() as {port:number}).port}`}});
+    repo.put("project","p",{title:"fixture"},0);
+    const result=await media.image({projectId:"p",sessionId:"draft-cover-ratio",contentRevision:1,prompt:"为文章绘制宽幅封面",role:"cover",format:"cover_landscape",size:"1536x1024"},{signal:new AbortController().signal,submitting:()=>{},checkpoint:()=>{}});
+    const meta=await sharp((await assets.read(result.assetId)).bytes).metadata();
+    expect(meta.width).toBe(600);expect(meta.height).toBe(255);expect(prompt).toContain("中央");
+    for (const [format,height] of [["cover_toutiao",255],["cover_toutiao_list",400]] as const) {
+      const next=await media.image({projectId:"p",sessionId:`draft-${format.replaceAll("_","-")}`,contentRevision:1,prompt:"为文章绘制封面",role:"cover",format,size:"1536x1024"},{signal:new AbortController().signal,submitting:()=>{},checkpoint:()=>{}});
+      const actual=await sharp((await assets.read(next.assetId)).bytes).metadata();expect(actual.width).toBe(600);expect(actual.height).toBe(height);
+    }
+  } finally {await new Promise<void>(resolve=>server.close(()=>resolve()));repo.close();await rm(home,{recursive:true,force:true});}
+});

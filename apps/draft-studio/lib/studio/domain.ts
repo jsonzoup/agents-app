@@ -46,9 +46,10 @@ export function archiveDocument(repo: StudioRepository, input: { url: string; ti
   });
   });
 }
-export function validateEvidence(repo: StudioRepository, raw: unknown): EvidenceRef {
+export function validateEvidence(repo: StudioRepository, raw: unknown, lookup?: (id: string) => DocumentVersion | undefined): EvidenceRef {
   const ref = evidenceSchema.parse(raw);
-  const document = repo.get<DocumentVersion>("document_version", `${ref.documentId}:${ref.documentVersion}`)?.data;
+  const versionId = `${ref.documentId}:${ref.documentVersion}`;
+  const document = lookup ? lookup(versionId) : repo.get<DocumentVersion>("document_version", versionId)?.data;
   const paragraph = document?.paragraphs.find(item => item.id === ref.paragraphId);
   if (!paragraph || !paragraph.text.includes(ref.quote)) throw new StudioError("INVALID_EVIDENCE", `引用不存在于指定原文版本和段落中：${ref.documentId}:${ref.documentVersion}/${ref.paragraphId}。${paragraph ? `该段原文开头：${JSON.stringify(paragraph.text.slice(0, 500))}。` : "该段落 ID 不存在。"}先 document_read 读取这个版本及段落，逐字复制连续原句（保留换行、标点和公式），不要改写引用或反复猜测。`, 422);
   if ((ref.start === undefined) !== (ref.end === undefined)) throw new StudioError("INVALID_EVIDENCE", "引用偏移必须成对提供。", 422);

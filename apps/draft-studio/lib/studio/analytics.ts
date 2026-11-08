@@ -32,8 +32,9 @@ function collectUsage(repo: StudioRepository) {
   const rows = repo.db.prepare(`SELECT seq,conversation_id conversation,created_at at,json_extract(data,'$.type') type,
     json_extract(data,'$.data.turn') turn,json_extract(data,'$.data.step') step,
     json_extract(data,'$.data.usage') usage,json_extract(data,'$.data.message.source') source,
-    (SELECT json_extract(j.value,'$.chunk.usage') FROM json_each(studio_events.data,'$.data.stream') j
-      WHERE json_extract(j.value,'$.chunk.type')='usage' ORDER BY CAST(j.key AS INTEGER) DESC LIMIT 1) streamUsage
+    CASE WHEN json_extract(data,'$.data.usage') IS NULL AND json_extract(data,'$.type') IN ('assistant/message','assistant/attempt')
+      THEN (SELECT json_extract(j.value,'$.chunk.usage') FROM json_each(studio_events.data,'$.data.stream') j
+        WHERE json_extract(j.value,'$.chunk.type')='usage' ORDER BY CAST(j.key AS INTEGER) DESC LIMIT 1) END streamUsage
     FROM studio_events WHERE kind='harness.event' AND json_extract(data,'$.type') IN ${usageTypes} ORDER BY seq`).all() as unknown as UsageEvent[];
   const turns = new Map<string, UsageEvent[]>();
   for (const row of rows) { const key = `${row.conversation}:${row.turn}`; const group = turns.get(key) ?? []; group.push(row); turns.set(key, group); }

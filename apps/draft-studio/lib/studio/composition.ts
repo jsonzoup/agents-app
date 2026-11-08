@@ -6,7 +6,7 @@ const assetId = z.string().min(1).max(200);
 export const compositionSchema = z.object({
   richArticle: z.array(z.object({ afterParagraph: z.number().int().positive(), assetId, caption: z.string().max(300).default("") }).strict()).max(30).optional(),
   cards: z.array(assetId).max(30).optional(),
-  coverPortrait: assetId.nullable().optional(), coverLandscape: assetId.nullable().optional(),
+  coverPortrait: assetId.nullable().optional(), coverLandscape: assetId.nullable().optional(), coverToutiao: assetId.nullable().optional(), coverToutiaoList: assetId.nullable().optional(),
   videos: z.object({ landscape: z.object({ assetId, coverAssetId: assetId }).strict().nullable().optional(), portrait: z.object({ assetId, coverAssetId: assetId }).strict().nullable().optional() }).strict().optional(),
 }).strict();
 export type Composition = z.infer<typeof compositionSchema>;
@@ -18,7 +18,7 @@ export function currentComposition(repo: StudioRepository, projectId: string, co
   const result: Composition = {};
   if (value.richArticle) result.richArticle = value.richArticle.filter(item => valid({ richArticle: [item] }));
   if (value.cards) result.cards = [...new Set(value.cards)].filter(id => valid({ cards: [id] }));
-  for (const field of ['coverPortrait', 'coverLandscape'] as const) if (value[field] === null || value[field] && valid({ [field]: value[field] })) result[field] = value[field];
+  for (const field of ['coverPortrait', 'coverLandscape', 'coverToutiao', 'coverToutiaoList'] as const) if (value[field] === null || value[field] && valid({ [field]: value[field] })) result[field] = value[field];
   if (value.videos) {
     result.videos = {};
     for (const direction of ['portrait', 'landscape'] as const) if (value.videos[direction] === null || value.videos[direction] && valid({ videos: { [direction]: value.videos[direction] } })) result.videos[direction] = value.videos[direction];
@@ -29,7 +29,7 @@ export function missingCompositionOutputs(outputs: OutputKind[], content: { titl
   const ready: Record<OutputKind, boolean> = {
     title: Boolean(content.title.trim()), short_title: Boolean(content.shortTitle?.trim()), summary: Boolean(content.summary?.trim()) && Array.from(content.summary ?? "").length >= 90 && Array.from(content.summary ?? "").length <= 100, short_text: Boolean(content.shortBody?.trim()) && Array.from(content.shortBody ?? "").length < 1000, topics: Boolean(content.topics?.length), text: Boolean(content.body.trim()),
     rich_article: Boolean(content.body.trim() && value?.richArticle?.length && value.coverLandscape), cards: Boolean(value?.cards?.length),
-    cover_portrait: Boolean(value?.coverPortrait), cover_landscape: Boolean(value?.coverLandscape),
+    cover_portrait: Boolean(value?.coverPortrait), cover_landscape: Boolean(value?.coverLandscape), cover_toutiao: Boolean(value?.coverToutiao), cover_toutiao_list: Boolean(value?.coverToutiaoList),
     video_portrait: Boolean(value?.videos?.portrait), video_landscape: Boolean(value?.videos?.landscape),
   };
   return outputs.filter(output => !ready[output]).map(output => generationOutputs[output]);
@@ -51,5 +51,7 @@ export function validateComposition(repo: StudioRepository, projectId: string, c
   value.cards?.forEach(id => use(id, "image/"));
   if (value.coverPortrait) use(value.coverPortrait, "image/", "portrait", true);
   if (value.coverLandscape) use(value.coverLandscape, "image/", "landscape", true);
+  if (value.coverToutiao) use(value.coverToutiao, "image/", "landscape", true);
+  if (value.coverToutiaoList) use(value.coverToutiaoList, "image/", "landscape", true);
   for (const direction of ["landscape", "portrait"] as const) { const video = value.videos?.[direction]; if (video) { use(video.assetId, "video/", direction); use(video.coverAssetId, "image/", direction, true); } }
 }

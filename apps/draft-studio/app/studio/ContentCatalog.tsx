@@ -18,6 +18,8 @@ export default function ContentCatalog({ projectId, revision, title, shortTitle,
     if (kind === "rich_article") return [...(value?.coverLandscape ? [value.coverLandscape] : []), ...(value?.richArticle?.map(item => item.assetId) ?? [])];
     if (kind === "cards") return value?.cards ?? [];
     if (kind === "cover_landscape") return value?.coverLandscape ? [value.coverLandscape] : [];
+    if (kind === "cover_toutiao_list") return value?.coverToutiaoList ? [value.coverToutiaoList] : [];
+    if (kind === "cover_toutiao") return value?.coverToutiao ? [value.coverToutiao] : [];
     if (kind === "cover_portrait") return value?.coverPortrait ? [value.coverPortrait] : [];
     const video = kind === "video_landscape" ? value?.videos?.landscape : kind === "video_portrait" ? value?.videos?.portrait : undefined;
     return video ? [video.assetId, video.coverAssetId] : [];

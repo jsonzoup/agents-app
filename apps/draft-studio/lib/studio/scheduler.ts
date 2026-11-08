@@ -8,7 +8,7 @@ import { researchBudget } from "./domain";
 import { nextDailyOccurrence, validTimeZone } from "./schedule-time";
 
 export const defaultResearchQuestion = "探索 AI 公司、模型、开源技术与商业的新变化，寻找与普通人相关、有解释价值的选题。";
-export const researchSceneInstructions = "基于 SOURCE_RESEARCH 的免费公开信源和已有知识，持续探索 AI 公司与模型、技术与开源、产品与商业、资本与基础设施的新变化。从研究员、产品经理、投资人、开发者、企业经营者、教育传播者和爱好者视角寻找关联、反证及替代解释，优先从大多数普通人的工作、家庭、收入、选择和日常处境切入，用具体问题命名，让读者立即明白与自己有什么关系；寻找真实的困惑、期待或矛盾带来情绪共鸣，再解释背后的机制和更广泛的意义，给出有用的判断或行动启发。避免行业黑话、空泛宏大叙事、夸张标题和制造焦虑；筛选有证据、有价值的选题，保存简报与可定位证据包，不凑数量，不生成文章。";
+export const researchSceneInstructions = "基于 SOURCE_RESEARCH 的免费公开信源和已有知识，持续探索 AI 公司与模型、技术与开源、产品与商业、资本与基础设施的新变化。从研究员、产品经理、投资人、开发者、企业经营者、教育传播者和爱好者视角寻找关联、反证及替代解释，用具体问题命名，选择真实且有解释价值的处境或利益关系，让不同背景的读者理解其意义；所谓普通人视角，是用清楚、自然的语言和具体可信的场景、问题、利益关系或选择解释复杂变化，让不同背景的读者理解并产生共鸣；不是在标题或正文套用“对普通人来说”等标签式句式，也不要求每篇都硬接日常生活。根据题材保留前沿技术、商业机制、行业人士和专业深度，必要术语解释清楚；尊重读者，不虚构处境或强行煽情。寻找真实的困惑、期待或矛盾带来情绪共鸣，再解释背后的机制和更广泛的意义，给出有用的判断或行动启发。避免行业黑话、空泛宏大叙事、夸张标题和制造焦虑；筛选有证据、有价值的选题，保存简报与可定位证据包，不凑数量，不生成文章。";
 export const researchQuestionSchema = z.string().trim().max(4000).refine(value => !value || value.length >= 5, "自定义方向至少 5 个字。").default("").transform(value => value || defaultResearchQuestion);
 const scheduleBase = { type: z.enum(["topic", "knowledge"]).default("topic"), enabled: z.boolean(), question: z.string().trim().max(4000).default(""), budget: researchBudgetSchema.default(researchBudget) };
 export const researchScheduleSchema = z.union([

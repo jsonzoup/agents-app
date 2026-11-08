@@ -26,8 +26,8 @@ export function assetCategorySQL() {
   const field = (key: string) => `json_extract(studio_records.data,'$.${key}')`;
   const mime = field("mime"), role = field("role"), format = field("format");
   const composition = (path: string, array = false) => `EXISTS(SELECT 1 FROM studio_record_versions c${array ? `,json_each(c.data,'$.value.${path}') b` : ""} WHERE c.kind='composition' AND c.id=${field("ownerId")} AND json_extract(c.data,'$.contentRevision')=${field("sourceRevision")} AND ${array ? (path === "cards" ? "b.value" : "json_extract(b.value,'$.assetId')") : `json_extract(c.data,'$.value.${path}')`}=studio_records.id)`;
-  const landscape = `(${format} IN ('video_landscape','cover_landscape') OR (coalesce(${format},'') NOT IN ('video_portrait','cover_portrait') AND ${field("width")}>${field("height")}))`;
-  const portrait = `(${format} IN ('video_portrait','cover_portrait') OR (coalesce(${format},'') NOT IN ('video_landscape','cover_landscape') AND ${field("height")}>${field("width")}))`;
+  const landscape = `(${format} IN ('video_landscape','cover_landscape','cover_toutiao','cover_toutiao_list') OR (coalesce(${format},'') NOT IN ('video_portrait','cover_portrait') AND ${field("width")}>${field("height")}))`;
+  const portrait = `(${format} IN ('video_portrait','cover_portrait') OR (coalesce(${format},'') NOT IN ('video_landscape','cover_landscape','cover_toutiao','cover_toutiao_list') AND ${field("height")}>${field("width")}))`;
   const main = `CASE
     WHEN ${mime} LIKE 'audio/%' THEN 'voice'
     WHEN ${role} IN ('subtitles','word_timestamps') THEN 'voice_files'

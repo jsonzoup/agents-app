@@ -16,6 +16,18 @@ const exportFolders: Record<AssetCategory, string> = {
 };
 const exportRoleNames: Record<string,string> = {summary_delivery:"\u6458\u8981",cover:"封面",video:"视频",article_delivery:"正文",short_body_delivery:"短正文",delivery_bundle:"作品与证据包",delivery_manifest:"交付清单",video_project:"视频工程",video_subtitles:"字幕"};
 
+/** Cross-platform archive name, bounded by UTF-8 bytes for common filesystems. */
+export function assetArchiveFilename(title: unknown, collection?: AssetCollection) {
+  let stem = String(title ?? "").replace(/[<>:"/\\|?*\x00-\x1f\x7f-\x9f]/g, "_").trim().replace(/[. ]+$/g, "");
+  if (!stem || /^\.+$/.test(stem)) stem = "未命名作品";
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(stem)) stem = `_${stem}`;
+  const suffix = collection === "article" ? "-图文素材.zip" : collection === "video" ? "-视频素材.zip" : "-素材.zip";
+  const encoder = new TextEncoder();
+  while (encoder.encode(stem + suffix).length > 220) stem = Array.from(stem).slice(0, -1).join("");
+  stem = stem.replace(/[. ]+$/g, "") || "未命名作品";
+  return stem + suffix;
+}
+
 /** Freeze IDs before reading bytes: pagination must never mix content versions. */
 export async function exportProjectAssets(repo: StudioRepository, artifacts: StudioArtifacts, id: string, collection?: AssetCollection) {
   repo.assertActive("project", id);
@@ -60,7 +72,8 @@ export async function exportProjectAssets(repo: StudioRepository, artifacts: Stu
         if (fallback) unplaced.set(category, fallback);
         const prefix = sequence ? `${String(sequence).padStart(3,"0")}-` : fallback ? `未编排-${String(fallback).padStart(3,"0")}-` : "";
         const label = category === "cards" ? "贴图" : category === "rich_article" ? "图文插图" : category === "voice" ? "口播" : data.role === "word_timestamps" ? "时间轴" : data.role === "subtitles" ? "字幕" : name;
-        const stem = `${prefix}${ordered ? label : name}`;
+        const coverName = data.format === "cover_toutiao_list" ? "头条列表缩略图" : data.format === "cover_toutiao" ? "头条文章封面" : data.format === "cover_landscape" ? "公众号封面" : name;
+        const stem = `${prefix}${ordered ? label : coverName}`;
         let uniqueStem=stem, suffix=2;
         // Human-readable numeric suffixes also distinguish equal names across extensions.
         while (usedNames.has(`${folder}/${uniqueStem}`.toLowerCase())) uniqueStem=`${stem}${suffix++}`;
@@ -76,5 +89,5 @@ export async function exportProjectAssets(repo: StudioRepository, artifacts: Stu
   if (repo.get("project", id)?.revision !== project.revision || repo.get("composition", id)?.revision !== compositionRevision || records.some(entry => repo.get("asset", entry.id)?.revision !== entry.revision)) throw new StudioError("VERSION_CONFLICT", "导出期间内容或素材已更新，请重新导出当前版本。", 409);
   manifest.sort((a,b)=>a.type.localeCompare(b.type) || (a.sequence ?? Number.MAX_SAFE_INTEGER) - (b.sequence ?? Number.MAX_SAFE_INTEGER) || a.path.localeCompare(b.path));
   zip.file("素材清单.json", JSON.stringify({ projectId: id, title: project.data.title, contentRevision: project.revision, assets: manifest }, null, 2));
-  return { bytes: await zip.generateAsync({ type: "nodebuffer", streamFiles: true }), revision: project.revision };
+  return { bytes: await zip.generateAsync({ type: "nodebuffer", streamFiles: true }), revision: project.revision, filename: assetArchiveFilename(project.data.title, collection) };
 }

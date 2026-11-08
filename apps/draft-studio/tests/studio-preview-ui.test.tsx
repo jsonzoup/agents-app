@@ -8,7 +8,7 @@ const { render, fireEvent, waitFor, cleanup } = await import("@testing-library/r
 const { default: ChannelPreview } = await import("../app/studio/ChannelPreview");
 const { default: ContentCatalog } = await import("../app/studio/ContentCatalog");
 const { default: RichArticleBody } = await import("../app/studio/RichArticleBody");
-const value = { title: "完整标题", shortTitle: "短标题", shortBody: "这是独立的小红书短正文。", body: "第一段。\n\n第二段。", contentRevision: 2, contentHash: "hash", layout: { revision: 1, data: { projectId: "p", contentRevision: 2, contentHash: "hash", stale: false, value: { richArticle: [{ afterParagraph: 1, assetId: "inline", caption: "机制解释" }], cards: ["card-1", "card-2"], coverLandscape: "wide", coverPortrait: "tall", videos: { landscape: { assetId: "movie-wide", coverAssetId: "wide" }, portrait: { assetId: "movie-tall", coverAssetId: "tall" } } } } } };
+const value = { title: "完整标题", shortTitle: "短标题", shortBody: "这是独立的小红书短正文。", body: "第一段。\n\n第二段。", contentRevision: 2, contentHash: "hash", layout: { revision: 1, data: { projectId: "p", contentRevision: 2, contentHash: "hash", stale: false, value: { richArticle: [{ afterParagraph: 1, assetId: "inline", caption: "机制解释" }], cards: ["card-1", "card-2"], coverLandscape: "wide", coverToutiao: "toutiao-wide", coverPortrait: "tall", videos: { landscape: { assetId: "movie-wide", coverAssetId: "wide" }, portrait: { assetId: "movie-tall", coverAssetId: "tall" } } } } } };
 
 test("all channel previews share saved text and ordered assets; changing preview never mutates or starts generation", async () => {
   const old = globalThis.fetch, requests: { url: string; method?: string }[] = [];
@@ -34,7 +34,7 @@ test("all channel previews share saved text and ordered assets; changing preview
     fireEvent.click(view.getByRole("button", { name: "横版 16:9" })); expect(view.container.querySelector('video')?.src).toEndWith("movie-wide");
     fireEvent.click(view.getByRole("button", { name: "视频号" })); expect(view.container.querySelector('video')?.poster).toEndWith("wide");
     fireEvent.click(view.getByRole("button", { name: "头条" })); expect(view.container.querySelector('img[src$="inline"]')).not.toBeNull();
-    expect(view.container.querySelector('[aria-label="头条封面"] img')?.getAttribute("src")).toBe("/api/studio/assets/wide");
+    expect(view.container.querySelector('[aria-label="头条封面"] img')?.getAttribute("src")).toBe("/api/studio/assets/toutiao-wide");
     expect(requests.length).toBe(1); expect(requests.every(request => !request.method || request.method === "GET")).toBe(true);
     view.rerender(<ChannelPreview projectId="p" revision={2} title={value.title} shortTitle="人工修改" body={value.body}/>);
     expect(view.container.querySelector('img')).toBeNull(); expect(view.getAllByRole("status").some(item => item.textContent?.includes("旧排版"))).toBe(true);
@@ -56,12 +56,12 @@ test("Xiaohongshu never substitutes the full article when short text is missing"
   }finally{cleanup();globalThis.fetch=old;}
 });
 
-test("content catalog exposes all twelve reusable formats and targeted regeneration instead of channel duplication", async () => {
+test("content catalog exposes all reusable formats and targeted regeneration instead of channel duplication", async () => {
   const old = globalThis.fetch, chosen: string[] = [];
   globalThis.fetch = (async () => Response.json(value)) as unknown as typeof fetch;
   const view = render(<ContentCatalog projectId="p" revision={2} title={value.title} shortTitle={value.shortTitle} shortBody={value.shortBody} body={value.body} topics={["AI"]} onGenerate={kind => chosen.push(kind)} onEdit={() => {}} onPreview={() => {}}/>);
   try {
-    await waitFor(() => expect(view.container.querySelectorAll('.ds-content-tile')).toHaveLength(12));
+    await waitFor(() => expect(view.container.querySelectorAll('.ds-content-tile')).toHaveLength(14));
     await waitFor(() => expect(view.container.querySelector('video')).not.toBeNull());
     expect(view.queryByRole("button", { name: "渠道预览" })).toBeNull();
     expect(view.getAllByRole("button", { name: "预览" }).length).toBeGreaterThan(0);
@@ -137,7 +137,7 @@ test("article channels disclose missing cover and illustrations without starting
     await waitFor(() => expect(view.getAllByRole("status").length).toBe(2));
     for (const channel of ["公众号", "头条"]) {
       fireEvent.click(view.getByRole("button", { name: channel }));
-      expect(view.container.textContent).toContain("尚未关联横版封面"); expect(view.container.textContent).toContain("尚未关联正文插图");
+      expect(view.container.textContent).toContain("尚未关联对应渠道封面"); expect(view.container.textContent).toContain("尚未关联正文插图");
       expect(view.container.querySelector("img")).toBeNull(); expect(view.container.textContent).toContain("第一段。");
     }
   } finally { cleanup(); globalThis.fetch = old; }

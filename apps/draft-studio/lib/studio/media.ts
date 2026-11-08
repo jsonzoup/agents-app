@@ -7,7 +7,7 @@ import type { JobContext } from "./jobs";
 import { digest } from "./domain";
 import { requestVoice, downloadVoice, voiceCues, voiceSrt, type VoiceWord } from "../../server/video-voice";
 
-export type ImageInput = { projectId: string; sessionId: string; contentRevision: number; visualRevision?: number; prompt: string; role: "cover" | "illustration"; size: "1024x1024" | "1536x1024" | "1024x1536"; format?: "cards" | "rich_article" | "cover_portrait" | "cover_landscape" };
+export type ImageInput = { projectId: string; sessionId: string; contentRevision: number; visualRevision?: number; prompt: string; role: "cover" | "illustration"; size: "1024x1024" | "1536x1024" | "1024x1536"; format?: "cards" | "rich_article" | "cover_portrait" | "cover_landscape" | "cover_toutiao" | "cover_toutiao_list" };
 export type VoiceInput = { projectId: string; sessionId: string; contentRevision: number; scriptRevision?: number; narration: string; sceneId: string; voice: string; rate: number; operationId: string; reuseFromJobId?: string };
 type ImageResponse = { data?: { b64_json?: string; url?: string; task_id?: string; id?: string; status?: string }[] | { task_id?: string; id?: string; status?: string; result?: ImageResponse }; task_id?: string; id?: string; status?: string; result?: ImageResponse; output?: ImageResponse };
 function imageValue(result: ImageResponse): { b64_json?: string; url?: string } | undefined {
@@ -115,7 +115,9 @@ export class StudioMedia {
     };
     if (!remoteId) {
       context.submitting();
-      result = await request(endpoint, { method: "POST", body: JSON.stringify({ model: config.model, prompt: input.prompt, n: 1, size: input.size, output_format: "png", async: true }) });
+      result = await request(endpoint, { method: "POST", body: JSON.stringify({ model: config.model, prompt: ["cover_landscape", "cover_toutiao"].includes(input.format ?? "") ? `${input.prompt}
+
+最终封面将从画面中央裁切为约 2.35:1 的宽幅，所有主体、文字和关键信息均置于中央约 60% 高度范围内，四周留白，避免裁掉。` : input.prompt, n: 1, size: input.size, output_format: "png", async: true }) });
       const value = remoteValue(result); remoteId = result.task_id ?? value?.task_id ?? result.id ?? value?.id;
       // A completed synchronous response must also be durable before decoding.
       context.checkpoint({ response: result }, remoteId ?? "synchronous-response");
@@ -137,13 +139,18 @@ export class StudioMedia {
     const bytes = value.b64_json ? Buffer.from(value.b64_json, "base64") : (await publicFetch(value.url!, context.signal)).bytes;
     const image = sharp(bytes, { limitInputPixels: 36_000_000 }), metadata = await image.metadata();
     if (!metadata.width || !metadata.height) throw new StudioError("INVALID_IMAGE", "图片没有有效尺寸。", 422);
+    // Landscape article covers use the wide account-feed crop; keep video composition separate.
+    const crop = ["cover_landscape", "cover_toutiao"].includes(input.format ?? "") && input.role === "cover" && metadata.width > metadata.height
+      ? { left: 0, top: Math.floor((metadata.height - Math.min(metadata.height, Math.round(metadata.width / 2.35))) / 2), width: metadata.width, height: Math.min(metadata.height, Math.round(metadata.width / 2.35)) } : undefined;
+    const source = crop ? await sharp(bytes, { limitInputPixels: 36_000_000 }).extract(crop).png().toBuffer() : bytes;
+    const sourceMetadata = crop ? await sharp(source).metadata() : metadata;
     // Keep PNG compatibility (including transparency) while targeting roughly 1 MiB.
     // Work from the original bytes on every pass to avoid accumulating losses.
-    let normalized = await image.png({ palette: true, quality: 85, effort: 7 }).toBuffer();
+    let normalized = await sharp(source).png({ palette: true, quality: 85, effort: 7 }).toBuffer();
     for (const scale of [0.85, 0.7, 0.55, 0.4, 0.3]) {
       if (normalized.length <= 1024 * 1024) break;
-      normalized = await sharp(bytes, { limitInputPixels: 36_000_000 })
-        .resize({ width: Math.max(1, Math.round(metadata.width * scale)), height: Math.max(1, Math.round(metadata.height * scale)), fit: "inside", withoutEnlargement: true })
+      normalized = await sharp(source, { limitInputPixels: 36_000_000 })
+        .resize({ width: Math.max(1, Math.round(sourceMetadata.width! * scale)), height: Math.max(1, Math.round(sourceMetadata.height! * scale)), fit: "inside", withoutEnlargement: true })
         .png({ palette: true, quality: 80, effort: 7 }).toBuffer();
     }
     context.signal.throwIfAborted();
