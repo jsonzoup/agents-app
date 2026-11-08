@@ -24,9 +24,9 @@ test("new project stays temporary until a message is sent",async()=>{
  const old=globalThis.fetch;const writes:{url:string;body:any}[]=[];navigations.length=0;
  globalThis.fetch=(async(url:string,init?:RequestInit)=>{if(init?.method){writes.push({url,body:JSON.parse(String(init.body))});return Response.json({project:{id:"created"}})}return Response.json(url.endsWith("/session")?{token:"fixture"}:{items:[],total:0});}) as typeof fetch;
  const view=render(<NewProject/>);try{
-  expect(writes).toHaveLength(0);expect((view.getByRole("button",{name:"发送给小墨"}) as HTMLButtonElement).disabled).toBe(true);
+  expect(writes).toHaveLength(0);expect((view.getByRole("checkbox",{name:"公众号宽幅封面"}) as HTMLInputElement).checked).toBe(true);expect((view.getByRole("checkbox",{name:"头条列表缩略图"}) as HTMLInputElement).checked).toBe(true);expect((view.getByRole("checkbox",{name:"竖版视频与封面"}) as HTMLInputElement).checked).toBe(false);expect((view.getByRole("checkbox",{name:"横版视频与封面"}) as HTMLInputElement).checked).toBe(false);expect((view.getByRole("button",{name:"发送给小墨"}) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.change(view.getByLabelText("把您的创作想法告诉小墨吧"),{target:{value:"请研究 AI 数据中心"}});fireEvent.click(view.getByRole("button",{name:"发送给小墨"}));
-  await waitFor(()=>expect(navigations).toEqual(["/projects/created"]));expect(writes).toHaveLength(1);expect(writes[0].url).toContain("/projects/start");expect(writes[0].body.text).toBe("请研究 AI 数据中心");
+  await waitFor(()=>expect(navigations).toEqual(["/projects/created"]));expect(writes).toHaveLength(1);expect(writes[0].url).toContain("/projects/start");expect(writes[0].body.text).toBe("请研究 AI 数据中心");expect(writes[0].body.generation.outputs).toContain("cover_toutiao_list");expect(writes[0].body.generation.outputs).not.toContain("video_portrait");
  }finally{cleanup();globalThis.fetch=old;}
 });
 

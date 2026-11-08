@@ -14,7 +14,7 @@ test("generation selection asks only for content, supports image-only reruns and
   try {
     expect(view.queryByText("预览渠道 · 可多选")).toBeNull();
     expect(view.queryByLabelText("公众号")).toBeNull();
-    fireEvent.click(view.getByRole("checkbox", { name: "话题" })); fireEvent.click(view.getByRole("checkbox", { name: "标题" })); fireEvent.click(view.getByRole("checkbox", { name: "纯文字正文" })); fireEvent.click(view.getByRole("checkbox", { name: "横版封面" }));
+    fireEvent.click(view.getByRole("checkbox", { name: "话题" })); fireEvent.click(view.getByRole("checkbox", { name: "标题" })); fireEvent.click(view.getByRole("checkbox", { name: "纯文字正文" })); fireEvent.click(view.getByRole("checkbox", { name: "公众号宽幅封面" }));
     fireEvent.change(view.getByLabelText("补充要求（可选）"), { target: { value: "仅重新画图" } });
     fireEvent.click(view.getByRole("button", { name: "交给小墨生成" }));
     await waitFor(() => expect(view.getByRole("alert").textContent).toContain("作品版本已变化"));
@@ -23,13 +23,13 @@ test("generation selection asks only for content, supports image-only reruns and
   } finally { cleanup(); }
 });
 
-test("generation defaults include every format except landscape video and remember changes for each project", () => {
+test("generation defaults include every non-video format and remember changes for each project", () => {
   window.localStorage.clear();
   let view = render(<GenerationDialog projectId="remember-a" onClose={() => {}} onSubmit={async () => {}}/>);
   try {
     const boxes = view.getAllByRole("checkbox") as HTMLInputElement[];
-    expect(boxes).toHaveLength(12);
-    expect(boxes.filter(box => box.checked)).toHaveLength(11);
+    expect(boxes).toHaveLength(14);
+    expect(boxes.filter(box => box.checked)).toHaveLength(12);
     expect((view.getByRole("checkbox", { name: "横版视频与封面" }) as HTMLInputElement).checked).toBe(false);
     fireEvent.click(view.getByRole("checkbox", { name: "贴图" }));
     fireEvent.click(view.getByRole("checkbox", { name: "横版视频与封面" }));

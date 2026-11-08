@@ -19,7 +19,7 @@ export const generationSchema = z.object({
   instruction: z.string().trim().max(4000).default(""),
 }).strict();
 export type GenerationSelection = z.infer<typeof generationSchema>;
-export const defaultOutputs = (_channel = "article"): OutputKind[] => outputKeys.filter(kind => kind !== "video_landscape" && kind !== "cover_toutiao_list");
+export const defaultOutputs = (_channel = "article"): OutputKind[] => outputKeys.filter(kind => !kind.startsWith("video_"));
 export const textOutputs = new Set<OutputKind>(["title", "short_title", "summary", "short_text", "topics", "text", "rich_article"]);
 export function generationIntent(selection: GenerationSelection) {
   const channels = selection.channels.map(value => generationChannels[value]).join("、");

@@ -183,8 +183,8 @@ studio.post("/projects", async c => {
   return c.json(result, 201);
 });
 studio.post("/projects/start", async c => {
-  const input = z.object({ text: z.string().trim().min(1).max(32000), idempotencyKey: z.string().min(1).max(150), topicId: z.string().min(1).optional() }).strict().parse(await c.req.json());
-  return c.json(service().startProject(input.text, input.idempotencyKey, input.topicId), 201);
+  const input = z.object({ text: z.string().trim().min(1).max(32000), idempotencyKey: z.string().min(1).max(150), topicId: z.string().min(1).optional(), generation: generationSchema.optional() }).strict().parse(await c.req.json());
+  return c.json(service().startProject(input.text, input.idempotencyKey, input.topicId, input.generation), 201);
 });
 studio.get("/projects/:id", c => { const project = studioRepository().get("project", c.req.param("id")); if (!project || studioRepository().isDeleted("project", project.id)) return c.json({ error: "文章不存在。" }, 404); return c.json({ project, generationSelection: studioRepository().list<{ selection: unknown }>("generation_request", { equals: { projectId: project.id }, limit: 1 }).items[0]?.data.selection, conversation: conversation("project", project.id), sections: ["creative_brief", "visual_spec", "video_script", "scene"].map(kind => ({ kind, value: studioRepository().get(kind, project.id) })) }); });
 studio.post('/projects/:id/voices/recover-existing', async c => {

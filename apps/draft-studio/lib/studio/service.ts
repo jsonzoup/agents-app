@@ -25,7 +25,7 @@ import { StudioKnowledge } from "./knowledge";
 import { StudioWeKnora } from "./weknora";
 import { StudioGraph } from "./graph";
 import { StudioMedia, type ImageInput, type VoiceInput } from "./media";
-import { generationSchema, generationIntent, type GenerationSelection } from "./generation";
+import { generationSchema, generationIntent, defaultOutputs, type GenerationSelection } from "./generation";
 import { summarySchema, shortBodySchema, shortBodyCount, topicsSchema, normalizeTopics, generationInstructions } from "./generation";
 import { compositionSchema, validateComposition, currentComposition, missingCompositionOutputs, type Composition, type SavedComposition } from "./composition";
 import { bindTaskPrompt, type TaskPrompt } from "./task-prompt";
@@ -506,13 +506,15 @@ ${researchEfficiency}
       return { project, conversation };
     });
   }
-  startProject(text: string, idempotencyKey: string, topicId?: string) {
+  startProject(text: string, idempotencyKey: string, topicId?: string, generation?: GenerationSelection) {
     const message = z.string().trim().min(1).max(32000).parse(text);
-    return this.repo.transaction(() => this.repo.once("project-start", idempotencyKey, digest({ message, topicId }), () => {
+    const selection = generationSchema.parse(generation ?? { channels: ["article"], outputs: defaultOutputs(), instruction: "" });
+    return this.repo.transaction(() => this.repo.once("project-start", idempotencyKey, digest({ message, topicId, selection }), () => {
       const topic = topicId ? this.repo.get<{ title: string }>("topic", topicId) : undefined;
       if (topicId && !topic) throw new StudioError("NOT_FOUND", "选题不存在。", 404);
       const created = this.createProject(topic?.data.title ?? "新的创作", "article", idempotencyKey, topicId);
-      this.accept(created.conversation, message, `${idempotencyKey}:intent`, [], "user", topicId ? "goal" : "chat");
+      const intent = this.accept(created.conversation, message, `${idempotencyKey}:intent`, [], "user", "goal", false, { kind: "generation", version: 1, instructions: generationInstructions(selection) });
+      this.repo.put("generation_request", intent.id, { projectId: created.project.id, sessionId: created.conversation.sessionId, selection, contentRevision: created.project.revision, intentId: intent.id }, 0);
       return created;
     }));
   }

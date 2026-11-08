@@ -138,6 +138,7 @@ test("starting a new project atomically requires a message and deduplicates retr
     (service as any).accept=original;
     const first=service.startProject("研究数据中心", "once"),retry=service.startProject("研究数据中心", "once");
     expect(retry.project.id).toBe(first.project.id);expect(repo.list("project").total).toBe(1);expect(repo.list("intent").total).toBe(1);
+    const selected=repo.list<any>("generation_request").items[0]!.data.selection;expect(selected.outputs).toContain("cover_toutiao_list");expect(selected.outputs).not.toContain("video_portrait");expect(selected.outputs).not.toContain("video_landscape");
     expect(()=>service.startProject("另一项工作", "once")).toThrow();
     repo.put("topic","topic-1",{title:"值得研究的选题",status:"accepted",briefId:"brief-1",briefRevision:2,evidenceHash:"evidence"},0);
     const topicProject=service.startProject("请围绕这个选题创作", "topic-start", "topic-1");
