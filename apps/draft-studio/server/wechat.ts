@@ -1,3 +1,4 @@
+import { artifactPath } from "../lib/artifact-storage";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
@@ -96,7 +97,7 @@ async function normalizedImage(
 ): Promise<Buffer> {
   if (path.basename(fileName) !== fileName)
     throw new Error("草稿图片路径无效。");
-  const source = path.resolve(mediaRoot, fileName);
+  const source = await artifactPath(mediaRoot, fileName);
   if (!source.startsWith(`${mediaRoot}${path.sep}`))
     throw new Error("草稿图片路径无效。");
   let bytes: Buffer;

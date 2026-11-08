@@ -1,7 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { home, id, now, updateWorkspace } from "./store";
+import { home, id, now, readWorkspace, updateWorkspace } from "./store";
+import { workspaceDatabasePath } from "./storage-layout";
+import { WorkspaceDatabase } from "./workspace-database";
+import { artifactPath } from "./artifact-storage";
+import { configuredEmbeddingConfig } from "./embeddings";
 import { queryKnowledgeGraph } from "./knowledge-graph";
 import {
   normalizeKnowledgeCategory,
@@ -11,6 +15,8 @@ import {
   builtinWeKnoraConnection,
   builtinWeKnoraState,
   refreshBuiltinSession,
+  builtinWeKnoraSyncConnection,
+  activateBuiltinIndex,
 } from "./weknora-runtime";
 import type {
   Direction,
@@ -138,7 +144,7 @@ function environmentWeKnoraConfig(): WeKnoraPluginConfig {
       process.env.WEKNORA_MODE === "external" || baseUrl
         ? "external"
         : "builtin",
-    enabled: Boolean(baseUrl),
+    enabled: process.env.WEKNORA_ENABLED !== "false",
     baseUrl,
     apiKey: process.env.WEKNORA_API_KEY?.trim() ?? "",
     tenantId: process.env.WEKNORA_TENANT_ID?.trim() ?? "",
@@ -166,7 +172,7 @@ async function readWeKnoraPluginConfig(): Promise<WeKnoraPluginConfig> {
               : textField(parsed.baseUrl, 2048)
                 ? "external"
                 : "builtin",
-        enabled: parsed.enabled === true,
+        enabled: parsed.enabled !== false,
         baseUrl: textField(parsed.baseUrl, 2048),
         apiKey: textField(parsed.apiKey, 4096),
         tenantId: textField(parsed.tenantId, 200),
@@ -280,12 +286,12 @@ function weknoraFailureMessage(body: string, status: number): string {
   try {
     const parsed = jsonRecord(JSON.parse(body));
     const error = parsed.error;
-    if (typeof error === "string" && error.trim()) return error.trim();
+    if (typeof error === "string" && error.trim()) return `HTTP ${status}: ${error.trim()}`;
     const nested = jsonRecord(error);
     if (typeof nested.message === "string" && nested.message.trim())
-      return nested.message.trim();
+      return `HTTP ${status}: ${nested.message.trim()}`;
     if (typeof parsed.message === "string" && parsed.message.trim())
-      return parsed.message.trim();
+      return `HTTP ${status}: ${parsed.message.trim()}`;
   } catch {
     /* A proxy may return HTML; use the bounded status message below. */
   }
@@ -418,7 +424,7 @@ export async function knowledgePluginStatuses(): Promise<
   ];
 }
 
-async function activeWeKnoraConfig(): Promise<WeKnoraPluginConfig> {
+export async function activeWeKnoraConfig(): Promise<WeKnoraPluginConfig> {
   const config = await readWeKnoraPluginConfig();
   if (config.mode !== "builtin") return config;
   const connection = await builtinWeKnoraConnection();
@@ -465,6 +471,7 @@ async function searchLocalKnowledge(
 async function searchWeKnora(
   config: WeKnoraPluginConfig,
   query: string,
+  warn: (message: string) => void = () => undefined,
 ): Promise<KnowledgeSearchHit[]> {
   const endpoint = weknoraBaseUrl(config);
   if (!endpoint) return [];
@@ -479,14 +486,15 @@ async function searchWeKnora(
     knowledge_base_ids: knowledgeBaseIds,
     match_count: WEKNORA_MAX_RESULTS,
     rerank: { enabled: false },
+    disable_vector_match: config.mode === "builtin" && (!await configuredEmbeddingConfig() || builtinWeKnoraState().semanticAvailable === false || Boolean(builtinWeKnoraState().pendingKnowledgeBaseId)),
   };
-  const request = async (includePublicResources: boolean) => {
+  const request = async (includePublicResources: boolean, keywordOnly = body.disable_vector_match) => {
     const suffix = includePublicResources
       ? "/knowledge-search?resource_urls=public"
       : "/knowledge-search";
     return weknoraJson<WeKnoraSearchHit[]>(config, endpoint, suffix, {
       method: "POST",
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, disable_vector_match: keywordOnly }),
       headers: {
         "Content-Type": "application/json",
       },
@@ -496,7 +504,9 @@ async function searchWeKnora(
   try {
     envelope = await request(true);
   } catch {
-    envelope = await request(false);
+    // A provider outage must leave the keyword path available; no hash fallback.
+    envelope = await request(false, config.mode === "builtin" ? true : body.disable_vector_match);
+    if (config.mode === "builtin" && !body.disable_vector_match) warn("语义检索暂不可用，本次已降级为关键词检索。");
   }
   return (Array.isArray(envelope.data) ? envelope.data : [])
     .slice(0, WEKNORA_MAX_RESULTS)
@@ -537,14 +547,14 @@ export async function searchKnowledgePlugins(
   const config = await activeWeKnoraConfig();
   const statuses = await knowledgePluginStatuses();
   const enabled = statuses.filter((status) => status.enabled);
+  const warnings: string[] = [];
   const settled = await Promise.allSettled(
     enabled.map((status) =>
       status.id === "weknora"
-        ? searchWeKnora(config, query)
+        ? searchWeKnora(config, query, message => warnings.push(message))
         : searchLocalKnowledge(workspace, query),
     ),
   );
-  const warnings: string[] = [];
   const hits: KnowledgeSearchHit[] = [];
   for (const [index, result] of settled.entries()) {
     const plugin = enabled[index];
@@ -558,7 +568,7 @@ export async function searchKnowledgePlugins(
   return {
     query,
     searchedPlugins: enabled.map((plugin) => plugin.id),
-    warnings,
+    warnings: [...warnings, ...(config.mode === "builtin" && (!await configuredEmbeddingConfig() || builtinWeKnoraState().semanticAvailable === false || builtinWeKnoraState().pendingKnowledgeBaseId) ? ["语义检索尚未启用、服务不可用或新索引待同步，本次使用关键词与图谱。"] : [])],
     hits: hits.filter((hit) => {
       if (!hit.documentId || seen.has(hit.id)) return false;
       seen.add(hit.id);
@@ -682,6 +692,7 @@ export type WeKnoraSyncResult = {
   created: number;
   updated: number;
   failed: number;
+  skipped: number;
   errors: string[];
 };
 export type WeKnoraSyncRun = WeKnoraSyncResult & {
@@ -695,11 +706,13 @@ let activeSyncPromise: Promise<void> | undefined;
 let syncStarting = false;
 let latestSyncRun: WeKnoraSyncRun | undefined;
 
-function sourceKnowledgeContent(source: Source): string {
+async function sourceKnowledgeContent(source: Source): Promise<string> {
+  let fulltext = "";
+  if (source.contentFile) fulltext = await readFile(await artifactPath(path.join(home, "archive"), source.contentFile), "utf8");
   return [
     `# ${source.title}`,
     source.summary ? `> ${source.summary}` : "",
-    source.excerpt,
+    fulltext || source.excerpt,
     source.facts ? `## 已确认事实\n\n${source.facts}` : "",
     source.interpretation
       ? `## 分析与解释\n\n${source.interpretation}`
@@ -710,8 +723,7 @@ function sourceKnowledgeContent(source: Source): string {
     source.url ? `来源链接：${source.url}` : "",
   ]
     .filter(Boolean)
-    .join("\n\n")
-    .slice(0, 80_000);
+    .join("\n\n");
 }
 
 async function createBuiltinKnowledge(
@@ -719,6 +731,7 @@ async function createBuiltinKnowledge(
   endpoint: URL,
   knowledgeBaseId: string,
   source: Source,
+  content: string,
 ): Promise<string> {
   const created = await weknoraJson<{ id?: string }>(
     config,
@@ -728,7 +741,7 @@ async function createBuiltinKnowledge(
       method: "POST",
       body: JSON.stringify({
         title: source.title.slice(0, 160),
-        content: sourceKnowledgeContent(source),
+        content,
         status: "publish",
       }),
     },
@@ -738,11 +751,25 @@ async function createBuiltinKnowledge(
   return knowledgeId;
 }
 
+async function waitForIndexed(config: WeKnoraPluginConfig, endpoint: URL, knowledgeId: string): Promise<void> {
+  const deadline = Date.now() + 120_000;
+  while (Date.now() < deadline) {
+    const response = await weknoraJson<{ parse_status?: string; error_message?: string }>(config, endpoint, `/knowledge/${encodeURIComponent(knowledgeId)}`);
+    const status = response.data?.parse_status;
+    if (status === "completed") return;
+    if (status === "failed") throw new Error("知识文档索引失败，保留当前检索索引。");
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+  throw new Error("知识文档仍在索引，请稍后再次同步；当前检索索引已保留。");
+}
+
 async function runWorkspaceSync(
   workspace: Workspace,
   run: WeKnoraSyncRun,
 ): Promise<void> {
   const config = await activeWeKnoraConfig();
+  const target = await builtinWeKnoraSyncConnection();
+  if (target) config.knowledgeBaseIds = [target.knowledgeBaseId];
   const endpoint = weknoraBaseUrl(config);
   const knowledgeBaseId = config.knowledgeBaseIds[0] ?? "";
   if (config.mode !== "builtin" || !config.enabled || !endpoint || !knowledgeBaseId)
@@ -763,22 +790,32 @@ async function runWorkspaceSync(
   for (const [index, source] of sources.entries()) {
     run.stage = `正在同步 ${index + 1}/${sources.length}：${source.title}`;
     try {
+      const content = await sourceKnowledgeContent(source);
+      const contentHash = createHash("sha256").update(content).digest("hex");
+      const database = new WorkspaceDatabase(workspaceDatabasePath);
+      let previous: ReturnType<WorkspaceDatabase["knowledgeSync"]>;
+      try { previous = database.knowledgeSync(knowledgeBaseId, source.id); } finally { database.close(); }
+      if (previous?.content_hash === contentHash) {
+        await waitForIndexed(config, endpoint, previous.knowledge_id);
+        run.skipped += 1;
+        continue;
+      }
       const payload = {
         title: source.title.slice(0, 160),
-        content: sourceKnowledgeContent(source),
+        content,
         status: "publish",
       };
       const ownedExternalId =
         source.externalKnowledgeBaseId === knowledgeBaseId
           ? source.externalKnowledgeId
           : undefined;
-      let knowledgeId = ownedExternalId;
+      let knowledgeId = previous?.knowledge_id ?? ownedExternalId;
       if (knowledgeId) {
         try {
           await weknoraJson<unknown>(
             config,
             endpoint,
-            `/knowledge/${encodeURIComponent(knowledgeId)}`,
+            `/knowledge/manual/${encodeURIComponent(knowledgeId)}`,
             { method: "PUT", body: JSON.stringify(payload) },
           );
           run.updated += 1;
@@ -793,6 +830,7 @@ async function runWorkspaceSync(
             endpoint,
             knowledgeBaseId,
             source,
+            content,
           );
           run.created += 1;
         }
@@ -802,18 +840,16 @@ async function runWorkspaceSync(
           endpoint,
           knowledgeBaseId,
           source,
+          content,
         );
         run.created += 1;
       }
-      await updateWorkspace((current) => {
-        const found = current.sources.find((item) => item.id === source.id);
-        if (!found) return;
-        found.knowledgePluginId = "weknora";
-        found.externalKnowledgeId = knowledgeId;
-        found.externalKnowledgeBase = "Draft Studio 内置知识库";
-        found.externalKnowledgeBaseId = knowledgeBaseId;
-        found.externalSyncedAt = now();
-      });
+      // Persist the remote ID immediately so interrupted indexing resumes, not duplicates.
+      const syncDatabase = new WorkspaceDatabase(workspaceDatabasePath);
+      try { syncDatabase.saveKnowledgeSync(knowledgeBaseId, source.id, "", knowledgeId!); } finally { syncDatabase.close(); }
+      await waitForIndexed(config, endpoint, knowledgeId!);
+      const indexedDatabase = new WorkspaceDatabase(workspaceDatabasePath);
+      try { indexedDatabase.saveKnowledgeSync(knowledgeBaseId, source.id, contentHash, knowledgeId!); } finally { indexedDatabase.close(); }
     } catch (error) {
       run.failed += 1;
       if (run.errors.length < 12)
@@ -823,6 +859,44 @@ async function runWorkspaceSync(
     } finally {
       run.processed = index + 1;
     }
+  }
+  if (!run.failed) {
+    const initialIds = new Set(sources.map(source => source.id));
+    const database = new WorkspaceDatabase(workspaceDatabasePath);
+    let entries: ReturnType<WorkspaceDatabase["knowledgeSyncEntries"]>;
+    try { entries = database.knowledgeSyncEntries(knowledgeBaseId); } finally { database.close(); }
+    for (const entry of entries) {
+      if (initialIds.has(entry.source_id)) continue;
+      // Only documents recorded as this app's own derived copies are pruned.
+      await weknoraJson(config, endpoint, `/knowledge/${encodeURIComponent(entry.knowledge_id)}`, { method: "DELETE" });
+      const database = new WorkspaceDatabase(workspaceDatabasePath);
+      try { database.removeKnowledgeSync(knowledgeBaseId, entry.source_id); } finally { database.close(); }
+    }
+    if (sources.length) {
+      const query = sources[0].title.slice(0, 100);
+      const probe = await weknoraJson<WeKnoraSearchHit[]>(config, endpoint, "/knowledge-search", {
+        method: "POST", body: JSON.stringify({ query, knowledge_base_ids: [knowledgeBaseId], match_count: 1, rerank: { enabled: false }, disable_vector_match: !target?.embeddingModelId }),
+      });
+      if (!Array.isArray(probe.data) || !probe.data.length) throw new Error("新索引抽样检索未召回资料，保留当前索引，请核对检索配置。");
+    }
+    await updateWorkspace(async current => {
+      const latestSources = current.sources.filter(source => source.kind !== "候选链接" && Boolean(source.excerpt.trim() || source.facts.trim() || source.interpretation.trim()));
+      if (latestSources.length !== initialIds.size || latestSources.some(source => !initialIds.has(source.id))) throw new Error("同步期间资料发生变化，请再次同步后切换索引。");
+      const database = new WorkspaceDatabase(workspaceDatabasePath);
+      try {
+        for (const source of latestSources) {
+          const hash = createHash("sha256").update(await sourceKnowledgeContent(source)).digest("hex");
+          const record = database.knowledgeSync(knowledgeBaseId, source.id);
+          if (record?.content_hash !== hash) throw new Error("同步期间资料发生变化，请再次同步后切换索引。");
+          source.knowledgePluginId = "weknora";
+          source.externalKnowledgeId = record.knowledge_id;
+          source.externalKnowledgeBase = "Draft Studio 内置知识库";
+          source.externalKnowledgeBaseId = knowledgeBaseId;
+          source.externalSyncedAt = now();
+        }
+      } finally { database.close(); }
+      await activateBuiltinIndex(knowledgeBaseId);
+    });
   }
   run.stage = run.failed
     ? `同步完成，${run.failed} 份失败`
@@ -853,6 +927,7 @@ export async function startWorkspaceToBuiltinWeKnora(
     created: 0,
     updated: 0,
     failed: 0,
+    skipped: 0,
     errors: [],
   };
   latestSyncRun = run;

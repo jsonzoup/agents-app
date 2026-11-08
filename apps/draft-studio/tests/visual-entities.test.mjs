@@ -25,9 +25,8 @@ test('visual context carries portrait and logo policies',()=>{
   expect(context).toContain('https://openai.com/');
 });
 
-test('directory entities are visible in Kuzu projection without fake evidence',()=>{
+test('visual directory never becomes knowledge entities without research evidence',()=>{
   const projection=buildKnowledgeProjection({sources:[],topics:[],drafts:[],sites:[],runs:[],topicRuns:[],entities:[],relations:[],settings:{frequencyHours:24,topicsPerRun:6,topicMix:{商业化:1,科研:0,'AI 产品':0,'AI 新趋势':0,'AI 边界':0,'AI 人文视角':0,'学术前沿':0},autoCollect:false}});
-  expect(projection.entities.length).toBe(visualEntities.length);
-  expect(projection.entities.find(e=>e.name==='NVIDIA')).toMatchObject({sourceIds:[],type:'公司'});
-  expect(projection.entities.find(e=>e.name==='OpenAI').aliases).toContain('开放AI');
+  expect(projection.entities).toHaveLength(0);
+  expect(visualEntities.length).toBeGreaterThan(0);
 });

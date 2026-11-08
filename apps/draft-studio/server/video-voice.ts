@@ -1,5 +1,6 @@
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
+import { PublicHttpError, retryPublicGet } from "../lib/studio/public-network";
 
 export type VoiceWord = { text: string; begin_time: number; end_time: number; begin_index?: number; end_index?: number };
 export type VoiceResult = { file: string; words: VoiceWord[]; requestId?: string; model: string; voice: string; rate: number };
@@ -31,7 +32,7 @@ export function parseVoiceEvents(text: string): { url: string; words: VoiceWord[
   return { url, words: result, requestId };
 }
 
-async function limitedBody(response: Response, limit: number): Promise<Buffer> {
+export async function limitedVoiceBody(response: Response, limit: number): Promise<Buffer> {
   if (!response.body) throw new Error("语音服务返回空响应。");
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = []; let size = 0;
@@ -55,26 +56,41 @@ export function voiceSettings() {
 }
 
 /** Only narration is sent to the configured Bailian workspace; credentials never enter artifacts. */
-export async function synthesizeVoice(text: string, directory: string, index: number): Promise<VoiceResult> {
-  const apiKey = process.env.QWEN_TTS_API_KEY;
+export type VoiceConnection = { apiKey: string; url: string; model: string; voice: string; rate: number };
+export async function requestVoice(text: string, config: VoiceConnection, signal?: AbortSignal) {
+  const apiKey = config.apiKey;
   if (!apiKey) throw new Error("请配置服务端 QWEN_TTS_API_KEY 后生成配音视频。");
-  const settings = voiceSettings();
   if (!text.trim() || [...text].length > 3000) throw new Error("单幕口播为空或过长。");
-  const response = await fetch(`https://${settings.workspace}.cn-beijing.maas.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer`, {
+  const response = await fetch(config.url, {
     method: "POST", headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", "X-DashScope-SSE": "enable" },
-    body: JSON.stringify({ model: settings.model, input: { text, voice: settings.voice, format: "wav", sample_rate: 24000, rate: settings.rate, language_hints: ["zh"], word_timestamp_enabled: true } }),
-    signal: AbortSignal.timeout(120_000), redirect: "error",
+    body: JSON.stringify({ model: config.model, input: { text, voice: config.voice, format: "wav", sample_rate: 24000, rate: config.rate, language_hints: ["zh"], word_timestamp_enabled: true } }),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000), redirect: "error",
   });
   if (!response.ok) throw new Error(`语音合成失败（HTTP ${response.status}），请检查业务空间、模型与音色权限。`);
-  const parsed = parseVoiceEvents((await limitedBody(response, 32 * 1024 * 1024)).toString("utf8"));
+  return parseVoiceEvents((await limitedVoiceBody(response, 32 * 1024 * 1024)).toString("utf8"));
+}
+export async function downloadVoice(parsed: { url: string }, signal?: AbortSignal) {
   const url = new URL(parsed.url);
   if (!/^dashscope-result-[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com$/.test(url.hostname) || !["http:", "https:"].includes(url.protocol) || url.username || url.password || url.port) throw new Error("语音下载地址不属于可信阿里云结果存储。");
   // The API may return HTTP signed OSS URLs; always download over TLS with no auth header.
   url.protocol = "https:";
-  const audio = await fetch(url, { signal: AbortSignal.timeout(60_000), redirect: "error" });
-  if (!audio.ok) throw new Error(`下载语音失败（HTTP ${audio.status}）。`);
-  const bytes = await limitedBody(audio, 40 * 1024 * 1024);
+  const deadline = signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000);
+  // Retry only this idempotent download, never the paid synthesis request.
+  const bytes = await retryPublicGet(async () => {
+    const audio = await fetch(url, { signal: deadline, redirect: "error" });
+    if (!audio.ok) {
+      await audio.body?.cancel();
+      throw new PublicHttpError(audio.status, audio.headers.get("retry-after") ?? undefined);
+    }
+    return limitedVoiceBody(audio, 40 * 1024 * 1024);
+  }, deadline);
   if (bytes.subarray(0, 4).toString() !== "RIFF" || bytes.subarray(8, 12).toString() !== "WAVE") throw new Error("语音服务未返回有效WAV音频。");
+  return bytes;
+}
+export async function synthesizeVoice(text: string, directory: string, index: number): Promise<VoiceResult> {
+  const settings = voiceSettings();
+  const parsed = await requestVoice(text, { ...settings, apiKey: process.env.QWEN_TTS_API_KEY ?? "", url: process.env.QWEN_TTS_URL || `https://${settings.workspace}.cn-beijing.maas.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer` });
+  const bytes = await downloadVoice(parsed);
   const file = path.join(directory, `voice-${index}.wav`);
   await writeFile(file, bytes, { mode: 0o600 });
   return { file, words: parsed.words, requestId: parsed.requestId, model: settings.model, voice: settings.voice, rate: settings.rate };

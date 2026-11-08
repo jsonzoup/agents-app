@@ -1,60 +1,103 @@
-# Draft Studio 技术栈与架构
+> 2026-11-07：执行链路已升级 workflow-v3，当前工具、阶段成果与审校预算见 [实施说明](WORKFLOW_V3_IMPLEMENTATION_2026-11-07.md)。本说明优先于下文旧执行步骤，editorial-v2 内容标准继续有效。
 
-本文描述当前实现。产品操作与配置细节见 [README](./README.md)；工作区的源码修改边界见 [agents-app/AGENTS.md](../../AGENTS.md)。
+> 2026-11-07：研究创作已切换 editorial-v2。当前契约与升级说明见 [EDITORIAL_V2.md](EDITORIAL_V2.md)。下文与新版冲突的旧创作步骤已停用；历史资料仍保留。
 
-## 工作区与边界
+# Draft Studio 当前架构
 
-Draft Studio 位于 `apps/draft-studio`，是本机内容创作应用。`deepseek-harness` 其余目录提供上游 DSH CLI、技能工具及部分 UI 组件；应用调用或引用这些能力，但本工作区开发在根目录 `apps/` 内修改应用和适配层。根级 Harness 仓库的其他目录只读，已有本地改动不属于本应用的修改范围。
+主规格：[DEVELOPMENT_DESIGN.md](./DEVELOPMENT_DESIGN.md)。逐项实现和验收证据：[IMPLEMENTATION_STATUS.md](./IMPLEMENTATION_STATUS.md)。本文区分新流程与尚未删除的旧流程，不能据架构图宣称全量验收。
 
-## 技术栈
+## 执行与边界
 
-| 层次 | 当前实现 |
-| --- | --- |
-| 页面 | Next.js 15 App Router、React 19、TypeScript、Tailwind CSS 4、Lucide 图标；主要页面在 `app/page.tsx` |
-| 本地 API | Next.js 路由适配 Hono；业务入口 `server/app.ts`，路径位于 `/api` |
-| 模型与研究 | DeepSeek HTTP 接口负责部分文本生成；DSH headless CLI 负责工具研究、技能加载、视频导演和审校 |
-| 数据与知识 | `workspace.json` 本地工作区、Kuzu WASM 知识图谱、本地嵌入与可选 WeKnora 内置或外部服务 |
-| 图像 | GPT Image 兼容接口异步任务、ManimGL 解释性插画、Sharp 与 SVG 本地排版 |
-| 视频与语音 | DSH 生成 ManimGL Python；受限渲染、FFmpeg/ffprobe；Qwen TTS 合成语音和字时间戳 |
-| 开发与测试 | Node.js 执行 Next.js 与 DSH，Bun 脚本及测试，Zod 运行时校验 |
+用户诉求与服务端场景规范分别持久化；当前原生输入对应的 TaskPrompt 通过 DSH systemPrompt.section 动态装配，冻结数据通过单独上下文传入。聊天、goal 目标、分页与 SSE 只显示诉求及实际回复/工作，旧模板仅作展示投影修正，原始历史不改写。见 [聊天提示词边界](./CHAT_PROMPT_BOUNDARY.md)。
 
-主要版本以 `package.json` 为准。仓库 Harness CLI 的原生能力要求真实 Node/V8，运行时版本要求见 README；Bun 不替代 CLI 的 Node 运行环境。
-
-## 模块关系
+应用位于工作区根目录 `apps/draft-studio/`。`deepseek-harness/` 完全只读；新流程使用应用内固定版本 `0.2.1-rc.5` 的已发布 Harness 包，不依赖上游 CLI 构建。Next.js 15、React 19、Node.js 22.19+、TypeScript；Bun 用于测试和脚本。
 
 ```text
-浏览器：文章 / 选题 / 素材 / 知识库
-    │ Next.js 页面与 /api 路由
-    ▼
-Hono 业务服务 server/app.ts
-    ├─ lib/store.ts ── workspace.json、素材文件、状态镜像
-    ├─ lib/knowledge-graph.ts / knowledge-plugins.ts ── Kuzu、WeKnora
-    ├─ lib/harness.ts ── DSH CLI ── 搜索 / 抓取 / 技能 / 工具
-    ├─ DeepSeek HTTP ── 选题、正文、视觉企划等
-    ├─ server/quality-review.ts ── DSH 双技能审校、修复与复检
-    ├─ 图片服务 / server/manim-illustration.ts ── 封面与插图
-    └─ server/video*.ts ── DSH 分镜代码 → ManimGL → Qwen TTS → FFmpeg
+/studio、/research、/topics、/projects、/projects/[id]、/knowledge、/settings
+  → /api/studio → server/studio.ts → StudioService
+      ├─ StudioRuntime → 一个常驻 Cordis Context → 每篇作品/每轮研究的独立 Agent handle
+      │    ├─ 原生 Agent、JSONL session、问答、todo、压缩、token meter
+      │    ├─ Home/skills 人设配置和每会话技能快照，禁用默认目录发现
+      │    └─ 原生 MCP client → 本机 /mcp → 会话作用域工具
+      ├─ StudioRepository → SQLite studio_* 表、版本、租约、预算、事件、幂等操作
+      ├─ StudioJobs → 持久队列、检查点、取消、已知远端续接、结果 outbox
+      ├─ 版本全文与段落 → SQLite FTS + WeKnora + Kuzu → 原句定位
+      └─ 执行工具 → 图片、TTS、隔离 ManimGL、独立 Harness 审校、受门禁保护的本地交付
 ```
 
-`app/api/[[...route]]/route.ts` 将请求交给 Hono 并限制请求体；`middleware.ts` 将文章等客户端路径映射到工作台。`lib/types.ts` 定义工作区与草稿类型；`lib/store.ts` 使用 Zod 解析和本地持久化，`workspace.json` 是工作区数据的权威来源，其他实体文件是镜像。后台任务的阶段与结果写入工作区，页面轮询状态。
+`lib/studio/runtime.ts` 是对象级防腐层，不引入 CLI 信号和进程退出处理。`StudioService` 持有 Home 独占租约；一篇文章可有多个会话，每个 session 只属于一篇文章，同一作品只允许一条会话执行写作；独立审校用受限关联 session，结果投回发起会话。HTTP 受理先持久化输入；稳定消息 ID、原始 session 事件和增量游标用于恢复与去重。浏览器断线不取消工作。原 session 丢失明确报错，不能新建替代历史。
 
-## 创作与交付
+模型传输错误经兼容适配器分类后交给官方 `dsh-llm-retry`，默认最多五次额外模型请求，原生事件持久化、退避可取消。仅重试失败模型步骤，已完成业务工具不重放；认证和请求错误不重试。诊断与验证见 [模型连接恢复](./MODEL_CONNECTION_RECOVERY.md)。
 
-1. 素材归档、搜索和知识检索构成可追溯资料；选题关联资料，研究阶段记录来源和未知。不能把模型生成文本当作已核实来源。
-2. 文章生成按渠道创建标题、正文和创作卡。`lib/writing-methods.ts` 与 `references/creative-method/SKILL.md` 提供以具体问题、证据和读者价值为核心的方法；不同渠道版本独立保存。
-3. `server/quality-review.ts` 在隔离目录向 DSH 提供素材及 `grill-with-docs`、`humanizer-zh`，发现问题后进行有限次数修复并复检。缺少真实图片时记录目视检查限制，不应声称看过画面。
-4. `lib/visual-plan.ts` 依据正文规划图片并检查证据；正文机制图可使用 ManimGL，复杂场景使用图片模型，文字卡由本地排版。封面单独由 GPT Image 服务生成并叠加标题。
-5. `server/video-director.ts` 向 DSH 提供文章、研究资料和知识，加载上游 ManimGL 技能并读取创作方法，生成分镜与场景代码。`server/video.ts` 做代码检查、隔离渲染、预览审校和正式输出；`server/video-voice.ts`、`server/video-delivery.ts` 合成语音、按实际语音时长调整分幕并生成字幕。当前输出为竖屏 1080×1920、30 FPS、H.264/AAC；GPT Image 封面作为首段。字幕按字时间戳对齐，动画同步到幕级，不保证幕内动作逐字对齐。
-6. 视频、字幕、分镜和工程包保存到 `media/`；文本、图片和视频的生成、失败及复检状态由各自任务记录展示。发布包下载与公众号草稿是独立交付动作，不等同自动发布。
+`lib/studio/harness-integration.ts` 直接通过公开插件 API 装配官方 Harness，不新增 kernel 配置体系。`lib/dsh-ui/` 复用上游投影、ChatView、工具树、问答、原生 InputBar/Lexical 输入状态机、todo 和上下文组件；应用只绑定授权数据与操作。发布包的 DSH Web loader 限制、vendor 来源与许可见 [集成说明](./lib/dsh-ui/README.md)。展示层统一经过 `chat-transport.ts` 过滤系统/技能/内部上下文，隐藏事件保留游标；恢复始终读取原始持久事件。
 
-## 数据、配置与运行
+设置支持真实人设和能力开关，所有运行技能归入 Home/skills；原生 Agent 使用独立冻结技能目录，防止手动或小墨修改影响进行中的任务。文件编辑、维护聊天、版本冲突、备份和验证见 [小墨人设与技能管理](./ASSISTANT_PERSONA.md)。
 
-默认数据根目录 `~/xhs-home`，可通过 `DRAFT_STUDIO_HOME` 设置绝对路径：`workspace.json` 存工作区；`archive/` 保存来源与附件；`topics/`、`drafts/` 为实体镜像；`media/` 保存图片和视频；`runtime/` 存运行环境、临时任务和检索数据；`exports/` 存导出。`plugin-settings.json` 保存 WeKnora 连接设置。不要把这些目录当成可清理的构建缓存。
+审校与研究由 Harness 决定下一步，队列只管理生命周期和投递。双技能及依赖须真实加载并记录 hash。文本最多初审加四轮修复，连续两轮无改善停止；格式重试有限额。独立选题审校按简报和全轮持久预算限额，不能换幂等键绕过。
 
-服务端从应用的 `.env.local` 或环境读取 DeepSeek、图片服务、Qwen TTS、WeKnora 和微信配置；具体变量见 `.env.example` 与 README，密钥不应进入仓库或 DSH 渲染产物。图片服务地址与模型权限取决于当前服务商和密钥，连接成功不等于账户有出图权限。
+Job 检查点与终态写入在事务内核对执行租约，旧执行者不能覆盖后继结果；队列按可用 handler 查询，结果通知也纳入停机等待。正常停机保存 `HOST_SUSPENDED`，重启只续接声明支持且检查点/远端状态确定的原任务；主动取消保持停止，远端提交不明不重提。会话私有配置完整写入后原子发布，明确清除的密钥不再从环境回填。
 
-在应用目录运行 `bun run dev` 可启动开发服务；`bun run build` 后用 `bun run start` 启动生产服务。默认地址 `http://127.0.0.1:8794`。长时间生成任务依附服务进程，重启前检查运行状态；构建时可设置应用内独立 `DRAFT_STUDIO_DIST_DIR`，启动时使用同一值。已有 Harness CLI 构建产物是 DSH 功能的运行前提，本工作区不自动重建或修改上游仓库。
+## 研究与知识
 
-## 验证入口
+`StudioCollection` 是按已验证信源规则运行的确定性采集执行器，经 `StudioJobs` 保存读取预算、站点快照、候选和逐篇回执。知识库提供每日/间隔调度、立即执行、停止与逐站进度；任务离开页面继续，宿主恢复沿用检查点。AI 规则编写仍归 Harness 信源会话负责。详见 [知识库自动采集](./KNOWLEDGE_COLLECTION.md)。
 
-在 `apps/draft-studio` 下执行：`bun run typecheck` 检查类型；`bun run test:topics` 覆盖研究与文章生成；`bun run test:quality` 覆盖审校及进度；`bun run test:video` 覆盖视频相关逻辑；`bun run test:graphics` 包含图像及实际渲染相关测试。真实 ManimGL 渲染测试依赖本地环境和 `MANIMGL_BIN`，模型、图片和语音的真实端到端调用还需要对应服务权限，可能产生费用；模拟测试通过不代表真实服务可用。
+`sources.ts` 保存 79 个版本化候选、分类规则和七种观察方向；候选默认停用，具体免费公开正文验证后才能启用。RSS、Atom、公开 HTML、GitHub 文档/发布说明、模型卡及可提取文字的 PDF 已有适配。目录、摘要、付费/登录墙和扫描 PDF 不能冒充全文。发现游标与待处理候选同事务保存，未读候选可分页恢复；跳过保留理由。
+
+公开采集的生产 PDF worker、arXiv 官方全文回退与限速、卡片发现和站点正文适配见 [公开采集排查与验证](./PUBLIC_COLLECTION_REVIEW.md)。网络重试只作用于幂等公开 GET，访问拒绝不重试；新链路不依赖旧 Reader 的 Jina 默认回退。
+
+`domain.ts` 保存不可变原文版本、hash、段落和 PDF 页码，区分发布与抓取时间。引用必须匹配指定版本和原句。正文分类记录依据及经营证据缺口，来源分类不替代正文分类。研究问题、可推翻假设、主张和事件分别版本化，简报冻结关联版本；创作交接保留支持、反证、缺口和搜索阅读记录。转载、同一原文的版本和空白差异不增加独立证据数。
+
+网页搜索保留完整问题，显式传递域名与起止日期，搜索历史保存相同条件；返回摘要仅作为发现线索。传递行为已用本机模拟服务验证，真实提供方的限制行为尚未验收。
+
+`knowledge.ts` 是可重建段落 FTS；`weknora.ts` 仅同步已登记的完整版本，验证候选索引召回后才激活，失败保留旧索引。`graph.ts` 从登记实体/关系生成真实 Kuzu 投影，中英别名可用于召回；不扫描用户文件。Windows Kuzu 使用进程内索引，从权威资料重建。真实 Qwen/WeKnora 联通尚未验收；模拟服务通过不能替代真实语义质量。
+
+## 内容与媒体
+
+新流程正文、论点、视觉规格、口播、场景代码均由 Harness 写入工具；工具执行保存、版本校验、生成和渲染。正文或证据变更使旧审校、创作卡、脚本、视觉规格和素材失效；后台不能用旧内容版本保存新分镜。图片/语音远端提交状态不明时拒绝盲重试。
+
+`inspection.ts` 将真实栅格像素传入独立视觉 Harness，并绑定原素材和变换后字节 hash。已验证的是本机模拟视觉端点及真实请求像素传输，尚无真实视觉服务验收。`delivery_save` 可打包通过独立文本审校及所选图片检查的图文、证据和清单。清单绑定正文、证据、配置、技能、素材与检查范围；有任何未解决问题即不通过。
+
+视觉审校只用本次输入之后的答案和技能记录；相同字节与上下文的最新独立检查决定有效状态，旧通过不能掩盖后来的失败。交付包异步写完后，最终事务再检查视觉版本、素材和检查记录，期间失效不标记交付。
+
+`video.ts` 默认执行 `video-storyboard.ts` 的结构化信息图分镜，复杂连续机制动画保留 Python ManimGL 路径。结构化路径只接收有限、转义的文字与布局，由应用生成 SVG 栅格和动效，无需临时模型代码或 Docker；生成 Python 仍仅在受限容器或 macOS 受限进程执行。`video_prepare` 按 renderer 检查所需依赖，读取真实素材，渲染自动绑定当前方向版本。语音先检查真实时长和时间戳，结构化分镜据此排时序，可用逐字口播 cue 同步画面重点。分幕及本地合成支持 hash 检查点，字幕在必要缩放阶段同时烧录，最后复制视频流、只编码一次 AAC；完成结果经 outbox 幂等绑定作品。画面渲染720p、最终封面、字幕和MP4为1080p，工程清单记录真实时长及尺寸。封面队列优先且回执不等待无关贴图。验证见 [视频链路升级](./VIDEO_STORYBOARD_V90.md)。图片/视频审校默认关闭时提供明确未检查的初版；完整视频视觉与真实听音仍未验收，不得签发完整音画质量通过。
+
+`captions.ts` 验证时间戳和两行中文布局，按显式字体文件/名称/hash 冻结并烧录 ASS。`video-coverage.ts` 制定每两秒、首尾、每幕、转场两侧和各条字幕的实际提帧计划；`video-inspection.ts` 汇总对应字节的独立检查和待检查批次。这些是采样覆盖，不能证明逐帧观看、连续转场或真实听音通过。
+
+## 数据与维护
+
+默认 Home `~/xhs-home/`，由 `DRAFT_STUDIO_HOME` 指定。新旧表共用 `db/workspace.sqlite`；原有表在显式迁移中保留。按实体 SQL 查询、索引与分页，不在进度更新时组装整个旧 Workspace。年度分库不启用，容量诊断和仓储扩展边界已保留。
+
+- `archive/YYYY/MM/`：已登记原文、附件；`media/YYYY/MM/`：图片、音频、视频、字幕和工程；`exports/YYYY/MM/`：交付。数据库记录相对路径及 hash。
+- `runtime/harness/sessions/`：原生 session；`runtime/harness/work/`：应用执行工作目录；`runtime/jobs/`：任务检查点与文件。
+- `config/model-settings.json` 及会话配置快照仅服务端，密钥不返回页面。空值保留，明确清除；进行中的会话继续使用固定快照。
+- `backups/`：数据库一致性快照、已登记素材，以及停机完整备份中的配置/session/历史登记文件。派生引擎索引可重建，不扫描任意 Home 文件。
+
+停机完整备份还复制由视频操作记录明确登记的 `runtime/jobs/<64hex>/` 工作文件，保证检查点引用的本地渲染结果可在新 Home 回查；不枚举任意运行目录。
+
+`studio-maintenance.ts` 要求显式绝对路径和停机选项，维护锁和执行租约防并发。备份校验每份文件 hash 和 SQLite integrity_check；恢复只写入不存在的新目录。迁移逐记录检查点可恢复，保留旧 ID、正文、媒体、渠道版本和历史消息，摘要不伪装全文，旧聊天不伪装原生研究事件。隔离备份、迁移、重定位恢复已测；用户 Home 尚未迁移和切换。
+
+## 旧流程与验证范围
+
+本轮新增 `StudioEngine` 统一界面与 MCP 的知识控制租约、配置冲突、启动/停止和同步门禁；独立内部 Embedding 路由校验引擎凭据和模型代际。设置页拆分模型、知识引擎、信源、运行状态。正文验证同时落档与建立关键词索引。
+
+主会话支持原生附件持久化与作用域读取；渠道切换共用原 session/证据并保存快照。文本按 SSE 的 `[DONE]` 完成，独立审校冻结用户要求、正文字符数及历史修复意见；明确数字篇幅约束由宿主强制核对。实际读者质量仍未通过人工验收。
+
+图片/语音 provenance 绑定模型、脚本/视觉版本、口播及场景，恢复结果也重新核对失效。视频本地检查点可安全重入并核对文件 hash，未完成真实渲染、视觉与交付。关闭宿主释放原生 MCP/session 和 Kuzu WASM worker，避免成功任务后后台线程驻留。
+
+根页面 `/`、旧 `/api`、`server/app.ts` 与 CLI/直连模型创作旁路仍在，尚未移除。新流程入口为 `/studio`。这两条链的并存只是当前未完成状态，不是目标架构；生产切换前必须清除旧创作旁路，检查运行任务并保留匹配备份与上一构建。
+
+`bun run test:studio` 使用隔离 Home 和模拟提供方，原生 Harness/MCP/skills/SQLite 真实运行；`node --import tsx tests/studio-graph.integration.mjs` 使用真实 Kuzu；生产 HTTP、维护 CLI 和真实文本实测分别记录，不能互相替代。四尺寸浏览器、真实语义服务、真实视频与完整闭环尚未验收，详见台账。
+
+
+### 执行效率与会话归属（2026-11-02）
+
+文章支持多个 conversation，每个 conversation 对应一个 Harness session 且只属于一篇文章。conversation_selection 保存选择；conversation_archive 使旧记录只读。新建不复制旧聊天，不自动执行。Job 始终使用原 conversationId 投递；同篇会话互斥执行；迁移保留旧 ID、session 与事件外键。
+
+execution-budget.ts 在公开 llm/stream 记录与预留整轮额度，审校计入 writer；截止时间跨重启保留。harness-integration.ts 继承官方摘要 hook，保留原生历史平衡、提交和缩小校验，创作检查点保留目标、版本、证据定位和下一步。modelToolResult 只缩减模型写回执，不修改权威原文。批量媒体合并终态通知，场景渲染省略重传代码，未变单幕口播复用。详见 EFFICIENCY_OPTIMIZATION.md。
+
+
+## Superagent 架构采纳（2026-11-02）
+
+调研与适配边界见 [SUPERAGENT_ARCHITECTURE_RESEARCH.md](./SUPERAGENT_ARCHITECTURE_RESEARCH.md)。`StudioExecutor` 只串行投递同 session 的输入，不运行第二套推理循环；持久 intent 与原生 inbox/JSONL 负责恢复。`StudioEffects` 只承载可幂等的 Job 结果通知，以 SQLite 唯一键、generation 栅栏、并发上限和持久退避避免覆盖与空转；收费提交仍由现有 Job checkpoint/submission 安全规则控制。
+
+`StudioRepository.afterCommit` 支持嵌套事务，回滚丢弃唤醒，提交后执行异常单独记录。Job 终态、outbox 与 effect 在同事务内提交；结果等待订阅提交事件，超时/取消/关闭清理监听。恢复查询只读取活跃输入工作集，已受理历史每会话最多核对一条。`runtime.prompt` 在会话恢复 await 后重新核对任务权限，再写入原生 inbox。状态仍来自原生运行状态、持久输入、Job 和独立交付门禁；不能将 turn idle 当成任务已完成。

@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "熵衍之墨 · draft studio",
+  title: "熵衍之墨 · Draft Studio",
   description: "为新媒体文章创作服务的本地工作台，连接素材研究、选题、写作、审校与多平台交付",
 };
 

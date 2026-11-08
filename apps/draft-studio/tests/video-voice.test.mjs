@@ -1,5 +1,5 @@
-import {test,expect} from 'bun:test';
-import {parseVoiceEvents,voiceCues,voiceSrt} from '../server/video-voice';
+import {test,expect,spyOn} from 'bun:test';
+import {parseVoiceEvents,voiceCues,voiceSrt,downloadVoice} from '../server/video-voice';
 const word={text:'证据',begin_index:0,end_index:2,begin_time:80,end_time:400};
 const event=o=>'event:result\r\n'+JSON.stringify(o,null,2).split('\n').map(line=>'data:'+line).join('\r\n')+'\r\n\r\n';
 test('multiline SSE deduplicates timestamps and requires completed audio',()=>{
@@ -23,4 +23,21 @@ test('punctuation prefixed to the next spoken word closes the preceding cue',()=
   {...word,text:'需要判断。',begin_time:2300,end_time:3300}
  ],1);
  expect(cues).toEqual([{text:'整理不等于核实。',start:1.08,end:2.4},{text:'但回答需要判断。',start:2.6,end:4.3}]);
+});
+
+test('audio download retries a transient socket once over TLS, without provider credentials or synthesis',async()=>{
+ const wav=Buffer.alloc(44);wav.write('RIFF',0);wav.write('WAVE',8);
+ const calls=[];
+ const fetchMock=spyOn(globalThis,'fetch').mockImplementation(async(url,init)=>{
+  calls.push({url:String(url),init});
+  if(calls.length===1)throw new TypeError('fetch failed',{cause:Object.assign(new Error('socket reset'),{code:'ECONNRESET'})});
+  return new Response(wav);
+ });
+ try{
+  expect(await downloadVoice({url:'http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/audio.wav?Signature=fixture'})).toEqual(wav);
+  expect(calls).toHaveLength(2);
+  expect(calls.every(c=>c.url.startsWith('https://')&&!c.init.headers&&!c.init.method)).toBe(true);
+  await expect(downloadVoice({url:'https://example.com/audio.wav'})).rejects.toThrow('可信');
+  expect(calls).toHaveLength(2);
+ }finally{fetchMock.mockRestore();}
 });

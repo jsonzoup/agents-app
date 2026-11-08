@@ -12,21 +12,16 @@ import {
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { home } from "./store";
+import { extractSourceArchive } from "./source-archive";
+import { GO_TOOLCHAIN_VERSION, goToolchainSpec, installGoArchive } from "./go-toolchain";
+import { configuredEmbeddingConfig, embedTexts, semanticIndexName, type EmbeddingConfig } from "./embeddings";
 
 const WEKNORA_VERSION = "v0.8.3";
 const WEKNORA_SOURCE_SHA256 =
   "1ce1017151d1ab929a7d799d91472e33ffd1910f6b674ba998b8e281fdb20f5c";
-const GO_TOOLCHAIN_VERSION = "1.26.1";
-const GO_TOOLCHAIN_SHA256: Record<string, string> = {
-  "darwin-amd64": "65773dab2f8cc4cd23d93ba6d0a805de150ca0b78378879292be0b903b8cdd08",
-  "darwin-arm64": "353df43a7811ce284c8938b5f3c7df40b7bfb6f56cb165b150bc40b5e2dd541f",
-  "linux-amd64": "031f088e5d955bab8657ede27ad4e3bc5b7c1ba281f05f245bcc304f327c987a",
-  "linux-arm64": "a290581cfe4fe28ddd737dde3095f3dbeb7f2e4065cab4eae44dfc53b760c2f7",
-};
 const RUNTIME_PORT = 47821;
 const RUNTIME_READY_TIMEOUT_MS = 90_000;
 const RUNTIME_PREPARE_TIMEOUT_MS = 20 * 60_000;
-const MODEL_NAME = "draft-studio-local-embedding-v1";
 const KNOWLEDGE_BASE_NAME = "Draft Studio 内置知识库";
 const runtimeRoot = path.join(home, "runtime", "weknora");
 const settingsPath = path.join(runtimeRoot, "runtime.json");
@@ -44,6 +39,8 @@ type RuntimeSettings = {
   aesKey: string;
   knowledgeBaseId?: string;
   embeddingModelId?: string;
+  indexFingerprint?: string;
+  pendingIndex?: { knowledgeBaseId: string; embeddingModelId: string; fingerprint: string };
   appPort?: number;
   updatedAt: string;
 };
@@ -53,6 +50,7 @@ type RuntimeSession = {
   knowledgeBaseId: string;
   embeddingModelId: string;
   baseUrl: string;
+  fingerprint?: string;
 };
 type RuntimeStore = {
   child?: ChildProcess;
@@ -89,6 +87,11 @@ export type BuiltinWeKnoraState = {
   lastError?: string;
   knowledgeBaseId?: string;
   embeddingModelId?: string;
+  embeddingModel?: string;
+  embeddingDimensions?: number;
+  semanticConfigured?: boolean;
+  semanticAvailable?: boolean;
+  pendingKnowledgeBaseId?: string;
   logPath: string;
 };
 
@@ -360,34 +363,23 @@ async function patchLiteServerEntry(root: string): Promise<void> {
     throw new Error("WeKnora Lite 初始化补丁写入校验失败。");
 }
 
-function goPlatform(): string {
-  const architecture =
-    process.arch === "arm64"
-      ? "arm64"
-      : process.arch === "x64"
-        ? "amd64"
-        : "";
-  if (!architecture)
-    throw new Error(`暂无适用于 ${process.arch} 的自动 Go 工具链。`);
-  if (process.platform === "darwin") return `darwin-${architecture}`;
-  if (process.platform === "linux") return `linux-${architecture}`;
-  throw new Error("当前平台暂不支持自动安装 Go 工具链。");
-}
-
 async function resolveGoExecutable(signal: AbortSignal): Promise<string> {
+  const goName = process.platform === "win32" ? "go.exe" : "go";
+  const configuredGo = process.env.GOROOT?.trim();
+  const command = configuredGo ? path.join(configuredGo, "bin", goName) : "go";
   try {
-    const installed = await runCommand("go", ["version"], {
+    const installed = await runCommand(command, ["version"], {
       timeoutMs: 10_000,
     });
-    if (installed.code === 0) return "go";
+    if (installed.code === 0) return command;
   } catch {
     /* Download the pinned toolchain below. */
   }
-  const localGo = path.join(toolchainRoot, "go", "bin", "go");
+  const spec = goToolchainSpec(process.platform, process.arch);
+  const localGo = path.join(toolchainRoot, "go", "bin", spec.executable);
   if (await exists(localGo)) return localGo;
   await mkdir(toolchainRoot, { recursive: true });
-  const platform = goPlatform();
-  const archiveName = `go${GO_TOOLCHAIN_VERSION}.${platform}.tar.gz`;
+  const archiveName = spec.archiveName;
   const archivePath = path.join(toolchainRoot, archiveName);
   updateState({
     stage: "准备本地编译工具",
@@ -401,23 +393,14 @@ async function resolveGoExecutable(signal: AbortSignal): Promise<string> {
     throw new Error(`下载 Go 工具链失败（HTTP ${response.status}）。`);
   const archive = Buffer.from(await response.arrayBuffer());
   const digest = createHash("sha256").update(archive).digest("hex");
-  if (digest !== GO_TOOLCHAIN_SHA256[platform])
+  if (digest !== spec.checksum)
     throw new Error(
-      `Go ${GO_TOOLCHAIN_VERSION} 工具链校验失败：期望 ${GO_TOOLCHAIN_SHA256[platform]}，实际 ${digest}。`,
+      `Go ${GO_TOOLCHAIN_VERSION} 工具链校验失败：期望 ${spec.checksum}，实际 ${digest}。`,
     );
   await writeFile(archivePath, archive, {
     mode: 0o600,
   });
-  const extract = await runCommand(
-    "tar",
-    ["-xzf", archivePath, "-C", toolchainRoot],
-    { timeoutMs: 5 * 60_000, signal },
-  );
-  if (extract.code !== 0 || !(await exists(localGo)))
-    throw new Error(
-      `解压 Go 工具链失败：${extract.stderr || extract.stdout || "缺少 go 二进制"}`,
-    );
-  return localGo;
+  return installGoArchive(archivePath, toolchainRoot, spec.executable, signal);
 }
 
 async function ensureSource(
@@ -457,15 +440,17 @@ async function ensureSource(
   const staging = `${root}.staging-${process.pid}-${randomUUID()}`;
   await mkdir(staging, { recursive: true });
   try {
-    const extract = await runCommand(
-      "tar",
-      ["-xzf", archivePath, "-C", staging, "--strip-components=1"],
-      { timeoutMs: 5 * 60_000, signal },
-    );
-    if (extract.code !== 0 || !(await exists(path.join(staging, "go.mod"))))
+    try {
+      await extractSourceArchive(archivePath, staging, signal);
+    } catch (error) {
+      if (signal.aborted) throw error;
       throw new Error(
-        `解压 WeKnora 源码失败：${extract.stderr || extract.stdout || "缺少 go.mod"}`,
+        `解压 WeKnora 源码失败：${error instanceof Error ? error.message : "未知错误"}`,
+        { cause: error },
       );
+    }
+    if (!(await exists(path.join(staging, "go.mod"))))
+      throw new Error("解压 WeKnora 源码失败：缺少 go.mod");
     if (await exists(root)) await rm(root, { recursive: true, force: true });
     await rename(staging, root);
   } finally {
@@ -489,9 +474,21 @@ async function ensureBinary(
   }
   await mkdir(runtimeRoot, { recursive: true });
   await ensureSource(sourceDir, managedSource, signal);
-  const binary = path.join(sourceDir, "WeKnora-lite");
+  const binary = path.join(sourceDir, process.platform === "win32" ? "WeKnora-lite.exe" : "WeKnora-lite");
   if (!(await exists(binary))) {
     const go = await resolveGoExecutable(signal);
+    if (process.platform === "win32") {
+      const compiler = process.env.CC?.trim() || "gcc";
+      let available = false;
+      try {
+        available = (await runCommand(compiler, ["--version"], { timeoutMs: 10_000, signal })).code === 0;
+      } catch (error) {
+        if (signal.aborted) throw error;
+        /* Report the missing compiler before downloading build dependencies. */
+      }
+      if (!available)
+        throw new Error("Windows 构建 WeKnora 需要支持 CGO 的 C 编译器。请安装 MinGW-w64，并将 gcc 加入 PATH，或在 .env.local 中设置 CC 为 gcc.exe 的绝对路径。");
+    }
     updateState({
       installed: true,
       stage: "构建 WeKnora Lite",
@@ -503,7 +500,11 @@ async function ensureBinary(
       ["build", "-tags", "sqlite_fts5", "-o", binary, "./cmd/server"],
       {
         cwd: sourceDir,
-        env: { ...buildEnvironment(), CGO_ENABLED: "1" },
+        env: {
+          ...buildEnvironment(),
+          CGO_ENABLED: "1",
+          PATH: [path.dirname(go), ...(process.env.CC && path.isAbsolute(process.env.CC) ? [path.dirname(process.env.CC)] : []), process.env.PATH || ""].join(path.delimiter),
+        },
         timeoutMs: 20 * 60_000,
         signal,
       },
@@ -635,10 +636,10 @@ async function ensureEmbeddingModel(
   token: string,
   internalSecret: string,
   appPort: number,
-  settings: RuntimeSettings,
+  config: EmbeddingConfig,
 ): Promise<string> {
   const expectedBaseUrl = `http://127.0.0.1:${appPort}/api/internal/embeddings/v1`;
-  const expectedName = `${MODEL_NAME}-${appPort}`;
+  const expectedName = semanticIndexName(config, appPort);
   const existing = await weKnoraRequest<{
     data?: Array<{
       id?: string;
@@ -648,8 +649,7 @@ async function ensureEmbeddingModel(
   }>(baseUrl, "/models", { token });
   const found = (existing.data ?? []).find(
     (model) =>
-      (model.id === settings.embeddingModelId ||
-        model.name === expectedName) &&
+      model.name === expectedName &&
       model.parameters?.base_url === expectedBaseUrl,
   );
   if (found?.id) return found.id;
@@ -664,13 +664,13 @@ async function ensureEmbeddingModel(
         display_name: "Draft Studio 内置检索向量",
         type: "Embedding",
         source: "remote",
-        description: "由 Draft Studio 托管的本地轻量检索向量服务。",
+        description: "由 Draft Studio 代理的真实语义向量服务，模型配置按索引代际固定。",
         parameters: {
           base_url: expectedBaseUrl,
           api_key: internalSecret,
           interface_type: "openai",
           provider: "openai",
-          embedding_parameters: { dimension: 384 },
+          embedding_parameters: { dimension: config.dimensions },
           spec: { api: "openai-embeddings" },
         },
       }),
@@ -678,10 +678,6 @@ async function ensureEmbeddingModel(
   );
   const id = created.data?.id;
   if (!id) throw new Error("创建 WeKnora 内置向量模型失败。");
-  settings.embeddingModelId = id;
-  settings.appPort = appPort;
-  settings.updatedAt = new Date().toISOString();
-  await persistSettings(settings);
   return id;
 }
 
@@ -689,10 +685,10 @@ async function ensureKnowledgeBase(
   baseUrl: string,
   token: string,
   embeddingModelId: string,
-  settings: RuntimeSettings,
   appPort: number,
+  fingerprint: string,
 ): Promise<string> {
-  const expectedName = `${KNOWLEDGE_BASE_NAME}-${appPort}`;
+  const expectedName = `${KNOWLEDGE_BASE_NAME}-${appPort}-${fingerprint}`;
   const existing = await weKnoraRequest<{
     data?: Array<{
       id?: string;
@@ -702,8 +698,7 @@ async function ensureKnowledgeBase(
   }>(baseUrl, "/knowledge-bases", { token });
   const found = (existing.data ?? []).find(
     (knowledgeBase) =>
-      (knowledgeBase.id === settings.knowledgeBaseId ||
-        knowledgeBase.name === expectedName) &&
+      knowledgeBase.name === expectedName &&
       knowledgeBase.embedding_model_id === embeddingModelId,
   );
   if (found?.id) return found.id;
@@ -720,7 +715,7 @@ async function ensureKnowledgeBase(
         embedding_model_id: embeddingModelId,
         summary_model_id: "",
         indexing_strategy: {
-          vector_enabled: true,
+          vector_enabled: Boolean(embeddingModelId),
           keyword_enabled: true,
           wiki_enabled: false,
           graph_enabled: false,
@@ -730,9 +725,6 @@ async function ensureKnowledgeBase(
   );
   const id = created.data?.id;
   if (!id) throw new Error("创建 WeKnora 内置知识库失败。");
-  settings.knowledgeBaseId = id;
-  settings.updatedAt = new Date().toISOString();
-  await persistSettings(settings);
   return id;
 }
 
@@ -797,6 +789,7 @@ async function prepareRuntime(
             WEKNORA_LITE_SETUP_TOKEN: settings.setupToken,
           },
           stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
           detached: process.platform !== "win32",
         });
         child.stdout?.pipe(log);
@@ -848,37 +841,54 @@ async function prepareRuntime(
       });
       const token = await autoSetup(baseUrl, settings.setupToken);
       assertCurrentGeneration(generation);
-      const embeddingModelId = await ensureEmbeddingModel(
-        baseUrl,
-        token,
-        settings.internalSecret,
-        appPort,
-        settings,
-      );
+      const config = await configuredEmbeddingConfig();
+      let semanticAvailable = false;
+      if (config) {
+        try { await embedTexts(["检索服务连接与向量维度验证"], config); semanticAvailable = true; }
+        catch { /* Keep keyword retrieval available; never fill the index with fake vectors. */ }
+      }
+      const fingerprint = config?.fingerprint ?? "keyword-v1";
+      const embeddingModelId = config ? await ensureEmbeddingModel(
+        baseUrl, token, settings.internalSecret, appPort, config,
+      ) : "";
       assertCurrentGeneration(generation);
       const knowledgeBaseId = await ensureKnowledgeBase(
-        baseUrl,
-        token,
-        embeddingModelId,
-        settings,
-        appPort,
+        baseUrl, token, embeddingModelId, appPort, fingerprint,
       );
       assertCurrentGeneration(generation);
+      // Keep the old active generation until all registered documents are indexed.
+      if (settings.knowledgeBaseId && settings.knowledgeBaseId !== knowledgeBaseId) {
+        settings.pendingIndex = { knowledgeBaseId, embeddingModelId, fingerprint };
+      } else {
+        settings.knowledgeBaseId = knowledgeBaseId;
+        settings.embeddingModelId = embeddingModelId;
+        settings.indexFingerprint = fingerprint;
+        settings.pendingIndex = undefined;
+      }
+      settings.appPort = appPort;
+      settings.updatedAt = new Date().toISOString();
+      await persistSettings(settings);
       runtimeStore.session = {
         token,
         expiresAt: jwtExpiry(token),
-        knowledgeBaseId,
-        embeddingModelId,
+        knowledgeBaseId: settings.knowledgeBaseId!,
+        embeddingModelId: settings.embeddingModelId ?? "",
+        fingerprint: settings.indexFingerprint,
         baseUrl,
       };
       updateState({
         status: "running",
         stage: "知识引擎运行中",
-        detail: "内置检索、资料同步与原文引用已就绪。",
+        detail: settings.pendingIndex ? "新检索索引待同步，当前索引和资料已保留。" : config ? semanticAvailable ? "语义向量与关键词检索已就绪。" : "语义服务校验未通过，关键词与图谱仍可使用。" : "关键词检索已就绪；尚未配置真实语义向量。",
         installed: true,
         port: RUNTIME_PORT,
-        knowledgeBaseId,
-        embeddingModelId,
+        knowledgeBaseId: settings.knowledgeBaseId,
+        embeddingModelId: settings.embeddingModelId,
+        embeddingModel: config?.model,
+        embeddingDimensions: config?.dimensions,
+        semanticConfigured: Boolean(config),
+        semanticAvailable,
+        pendingKnowledgeBaseId: settings.pendingIndex?.knowledgeBaseId,
         lastError: undefined,
       });
       return state();
@@ -916,7 +926,7 @@ export async function ensureBuiltinWeKnora(
   appPort: number,
   options: { force?: boolean } = {},
 ): Promise<BuiltinWeKnoraState> {
-  if (runtimeStore.state.status === "running" && runtimeStore.session)
+  if (!options.force && runtimeStore.state.status === "running" && runtimeStore.session)
     return state();
   if (
     !options.force &&
@@ -967,7 +977,7 @@ export async function refreshBuiltinSession(): Promise<
 > {
   if (runtimeStore.state.status !== "running") return runtimeStore.session;
   const settings = await loadSettings();
-  if (!settings.knowledgeBaseId || !settings.embeddingModelId)
+  if (!settings.knowledgeBaseId)
     throw new Error("内置 WeKnora 的知识库或向量模型尚未初始化。");
   const baseUrl = `http://127.0.0.1:${RUNTIME_PORT}`;
   const token = await autoSetup(baseUrl, settings.setupToken);
@@ -975,7 +985,8 @@ export async function refreshBuiltinSession(): Promise<
     token,
     expiresAt: jwtExpiry(token),
     knowledgeBaseId: settings.knowledgeBaseId,
-    embeddingModelId: settings.embeddingModelId,
+    embeddingModelId: settings.embeddingModelId ?? "",
+    fingerprint: settings.indexFingerprint,
     baseUrl,
   };
   return runtimeStore.session;
@@ -983,6 +994,27 @@ export async function refreshBuiltinSession(): Promise<
 
 export async function internalEmbeddingSecret(): Promise<string> {
   return (await loadSettings()).internalSecret;
+}
+
+export async function builtinWeKnoraSyncConnection(): Promise<RuntimeSession | undefined> {
+  const connection = await builtinWeKnoraConnection();
+  if (!connection) return undefined;
+  const pending = (await loadSettings()).pendingIndex;
+  return pending ? { ...connection, ...pending } : connection;
+}
+
+export async function activateBuiltinIndex(knowledgeBaseId: string): Promise<void> {
+  const settings = await loadSettings();
+  const pending = settings.pendingIndex;
+  if (!pending || pending.knowledgeBaseId !== knowledgeBaseId) return;
+  settings.knowledgeBaseId = pending.knowledgeBaseId;
+  settings.embeddingModelId = pending.embeddingModelId;
+  settings.indexFingerprint = pending.fingerprint;
+  settings.pendingIndex = undefined;
+  settings.updatedAt = new Date().toISOString();
+  await persistSettings(settings);
+  if (runtimeStore.session) runtimeStore.session = { ...runtimeStore.session, ...pending };
+  updateState({ knowledgeBaseId, embeddingModelId: pending.embeddingModelId, pendingKnowledgeBaseId: undefined, detail: "资料索引同步完成，已切换至新检索索引。" });
 }
 
 export async function stopBuiltinWeKnora(): Promise<BuiltinWeKnoraState> {

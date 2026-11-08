@@ -1,3 +1,4 @@
+import { artifactPath } from "../lib/artifact-storage";
 import { randomUUID, createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -100,20 +101,20 @@ async function renderBatch(input: Parameters<typeof renderManimIllustrations>[0]
         const output = [];
         for (const bytes of pngs) {
           const fileName = `${input.draft.id}-${randomUUID()}.png`;
-          await writeFile(path.join(input.mediaRoot, fileName), bytes, { flag: "wx", mode: 0o600 });
+          await writeFile(await artifactPath(input.mediaRoot, fileName, true), bytes, { flag: "wx", mode: 0o600 });
           generated.push(fileName);
           output.push({ fileName, sceneCode: result.sceneCode, review: result.review, qualityReview });
         }
         return output;
       } catch (error) {
-        await Promise.all(generated.splice(0).map(name => rm(path.join(input.mediaRoot, name), { force: true })));
+        await Promise.all(generated.splice(0).map(async name => rm(await artifactPath(input.mediaRoot, name), { force: true })));
         if (attempt === 2) throw error;
         correction = `\n上轮代码：${response}\n真实校验/渲染错误：${error instanceof Error ? error.message : String(error)}。修复后返回完整JSON，重新加载skill。`;
       }
     }
     throw new Error("Manim插画未完成。");
   } catch (error) {
-    await Promise.all(generated.map(name => rm(path.join(input.mediaRoot, name), { force: true })));
+    await Promise.all(generated.map(async name => rm(await artifactPath(input.mediaRoot, name), { force: true })));
     throw error;
   } finally { await rm(work, { recursive: true, force: true }); }
 }

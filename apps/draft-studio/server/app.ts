@@ -1,3 +1,4 @@
+import { artifactPath } from "@/lib/artifact-storage";
 import { workflowAt, finishWorkflow } from "@/server/generation-workflow";
 import { auditGenerated, repairGenerated, reviewAndRepair, type QualityPhase } from "@/server/quality-review";
 import { renderManimIllustrations, visualInputDigest } from "@/server/manim-illustration";
@@ -31,6 +32,7 @@ import {
   now,
   readWorkspace,
   updateWorkspace,
+  workspaceStorageStatus,
 } from "@/lib/store";
 import type {
   ContentChannel,
@@ -71,10 +73,7 @@ import {
   internalEmbeddingSecret,
   stopBuiltinWeKnora,
 } from "@/lib/weknora-runtime";
-import {
-  embedTextLocally,
-  localEmbeddingDimensions,
-} from "@/lib/local-embeddings";
+import { embedTexts, configuredEmbeddingConfig, semanticIndexName } from "@/lib/embeddings";
 import { runHarnessResearch, type HarnessProgressEvent } from "@/lib/harness";
 import { exploreTopicRequest } from "@/lib/topic-exploration";
 import { readArticle } from "@/lib/reader";
@@ -433,33 +432,28 @@ app.onError((error, c) => {
 });
 
 app.post("/internal/embeddings/v1/embeddings", async (c) => {
+  const config = await configuredEmbeddingConfig();
+  if (!config) return c.json({ error: "尚未配置语义向量服务。" }, 503);
   const body = await c.req.json<Record<string, unknown>>();
   const input = Array.isArray(body.input)
     ? body.input
     : typeof body.input === "string"
       ? [body.input]
       : [];
-  const texts = input
-    .filter((value): value is string => typeof value === "string")
-    .slice(0, 256);
-  if (!texts.length) return c.json({ error: "input cannot be empty" }, 400);
-  const data = texts.map((text, index) => ({
+  if (!input.length || input.length > 256 || input.some(value => typeof value !== "string" || !value.trim())) return c.json({ error: "input 必须是非空文本，最多 256 段。" }, 400);
+  const expectedModel = semanticIndexName(config, Number(configuredPort));
+  if (body.model !== expectedModel) return c.json({ error: "索引模型配置已改变，请同步新索引；禁止混用向量。" }, 409);
+  const vectors = await embedTexts(input as string[], config);
+  const data = vectors.map((embedding, index) => ({
     object: "embedding",
     index,
-    embedding: embedTextLocally(text.slice(0, 32_000)),
+    embedding,
   }));
   return c.json({
     object: "list",
-    model:
-      typeof body.model === "string"
-        ? body.model
-        : "draft-studio-local-embedding-v1",
+    model: expectedModel,
     data,
-    usage: {
-      prompt_tokens: texts.reduce((total, text) => total + text.length, 0),
-      total_tokens: texts.reduce((total, text) => total + text.length, 0),
-    },
-    dimensions: localEmbeddingDimensions,
+    dimensions: config.dimensions,
   });
 });
 
@@ -486,6 +480,8 @@ app.get("/workspace", async (c) => {
   return c.json(workspace);
 });
 
+app.get("/storage", async (c) => c.json(await workspaceStorageStatus()));
+
 app.get("/knowledge", async (c) => {
   const workspace = await readWorkspace();
   return c.json(
@@ -495,6 +491,7 @@ app.get("/knowledge", async (c) => {
 
 app.get("/knowledge/plugins", async (c) => {
   const weknora = await weKnoraPluginPublicConfig();
+  const embedding = await configuredEmbeddingConfig();
   if (weknora.mode === "builtin" && weknora.enabled)
     void ensureBuiltinWeKnora(Number(configuredPort));
   return c.json({
@@ -502,7 +499,8 @@ app.get("/knowledge/plugins", async (c) => {
     weknora,
     visualPromptLibrary: visualPromptLibraryInfo,
     runtime: builtinWeKnoraState(),
-    embeddingDimensions: localEmbeddingDimensions,
+    embedding: embedding ? { configured: true, model: embedding.model, dimensions: embedding.dimensions, fingerprint: embedding.fingerprint } : { configured: false },
+    embeddingDimensions: embedding?.dimensions ?? null,
     sync: weKnoraSyncState() ?? null,
   });
 });
@@ -907,7 +905,7 @@ async function generateTopicsBatch(
         const archived: Source[] = [];
         for (const article of articles) {
           const fileName = `fetched-${createHash("sha256").update(article.url).digest("hex").slice(0, 32)}.txt`;
-          await writeFile(path.join(home, "archive", fileName), `Source URL: ${article.url}\nFetched at: ${now()}\n\n${article.excerpt}\n`, { mode: 0o600 });
+          await writeFile(await artifactPath(path.join(home, "archive"), fileName, true), `Source URL: ${article.url}\nFetched at: ${now()}\n\n${article.excerpt}\n`, { mode: 0o600 });
           const source = await updateWorkspace((workspace) => {
             const existing = workspace.sources.find((entry) => canonicalUrl(entry.url) === canonicalUrl(article.url));
             if (existing && existing.kind !== "候选链接" && (existing.facts.trim() || existing.excerpt.trim())) return existing;
@@ -1159,7 +1157,7 @@ app.post("/sources/:id/file", async (c) => {
     ].includes(ext)
   )
     return c.json({ error: "支持 TXT、MD、PDF、DOCX 和常见图片。" }, 400);
-  const target = path.join(home, "archive", `${sourceId}${ext}`);
+  const target = await artifactPath(path.join(home, "archive"), `${sourceId}${ext}`, true);
   await mkdir(path.dirname(target), { recursive: true });
   const fileBytes = Buffer.from(await file.arrayBuffer());
   try {
@@ -1269,7 +1267,7 @@ app.get("/sources/:id/file", async (c) => {
   );
   if (!source?.fileName || !safeId.test(source.id))
     return c.json({ error: "附件不存在。" }, 404);
-  const target = path.resolve(home, "archive", source.fileName);
+  const target = await artifactPath(path.join(home, "archive"), source.fileName);
   if (!target.startsWith(`${path.resolve(home, "archive")}${path.sep}`))
     return c.json({ error: "附件路径无效。" }, 400);
   try {
@@ -1306,7 +1304,7 @@ app.get("/sources/:id/content", async (c) => {
   if (!source?.contentFile || !safeId.test(source.id))
     return c.json({ error: "这份资料还没有保存爬取原文。" }, 404);
   const archiveRoot = path.resolve(home, "archive");
-  const target = path.resolve(archiveRoot, source.contentFile);
+  const target = await artifactPath(archiveRoot, source.contentFile);
   if (!target.startsWith(`${archiveRoot}${path.sep}`))
     return c.json({ error: "原文路径无效。" }, 400);
   try {
@@ -1459,7 +1457,7 @@ app.post("/drafts/:id/image", async (c) => {
     const bytes = await normalizeDraftImage(sourceBytes, draft.channel);
     if (bytes.length > 30 * 1024 * 1024)
       return c.json({ error: "生成图片超过本地保存限制。" }, 502);
-    await writeFile(path.join(home, "media", fileName), bytes, {
+    await writeFile(await artifactPath(path.join(home, "media"), fileName, true), bytes, {
       flag: "wx",
       mode: 0o600,
     });
@@ -1474,7 +1472,7 @@ app.post("/drafts/:id/image", async (c) => {
     return c.json({ fileName, model });
   } catch (error) {
     if (generatedFile)
-      await unlink(path.join(home, "media", generatedFile)).catch(
+      await unlink(await artifactPath(path.join(home, "media"), generatedFile)).catch(
         () => undefined,
       );
     return c.json(
@@ -1772,7 +1770,7 @@ async function generateDraftVisualSetTask(
       if (spec.layout === "text_card") {
         fileName = `${draftId}-${crypto.randomUUID()}.png`;
         const bytes = await renderEditorialCard(spec, themedDraft, index, specs.length, undefined, visualTheme);
-        await writeFile(path.join(home, "media", fileName), bytes, { flag: "wx", mode: 0o600 });
+        await writeFile(await artifactPath(path.join(home, "media"), fileName, true), bytes, { flag: "wx", mode: 0o600 });
         generatedFiles.push(fileName);
       } else if (spec.renderer === "manim") {
         const asset = manimAssets.get(spec);
@@ -1804,7 +1802,7 @@ async function generateDraftVisualSetTask(
           );
           generatedFiles.push(fileName);
           const background = await readFile(
-            path.join(home, "media", fileName),
+            await artifactPath(path.join(home, "media"), fileName),
           );
           const bytes = await renderEditorialCard(
             spec,
@@ -1814,7 +1812,7 @@ async function generateDraftVisualSetTask(
             background,
             visualTheme,
           );
-          await writeFile(path.join(home, "media", fileName), bytes, {
+          await writeFile(await artifactPath(path.join(home, "media"), fileName, true), bytes, {
             mode: 0o600,
           });
         } catch (error) {
@@ -2032,7 +2030,7 @@ async function deriveWechatCoverAsset(
     WECHAT_COVER_HEIGHT,
   );
   const fileName = `${draft.id}-${crypto.randomUUID()}.png`;
-  await writeFile(path.join(home, "media", fileName), bytes, {
+  await writeFile(await artifactPath(path.join(home, "media"), fileName, true), bytes, {
     flag: "wx",
     mode: 0o600,
   });
@@ -2068,7 +2066,7 @@ async function reviewedImage(draft: Draft, context: unknown, create: (feedback: 
     const fileName = await create(feedback);
     try {
       await onStage?.(attempt ? "recheck" : "review", attempt);
-      const audit = await auditGenerated({ appRoot: process.cwd(), runtimeRoot: path.join(home, "runtime"), context: { article: draft, purpose: context }, candidate: { fileName }, images: [path.join(home, "media", fileName)] });
+      const audit = await auditGenerated({ appRoot: process.cwd(), runtimeRoot: path.join(home, "runtime"), context: { article: draft, purpose: context }, candidate: { fileName }, images: [await artifactPath(path.join(home, "media"), fileName)] });
       if (audit.passed) return { fileName, limitation: audit.limitation };
       if (attempt === 2) throw new Error(`图片在2次自动修复后仍未通过审校：${audit.issues.join("；")}`);
       feedback = `审校发现以下问题，必须修复后重新绘制：${audit.issues.join("；")}。保留事实、限定、主题和画幅。`;
@@ -2127,9 +2125,9 @@ async function createWechatCoverAsset(
     },
   );
   try {
-    const background = await readFile(path.join(home, "media", fileName));
+    const background = await readFile(await artifactPath(path.join(home, "media"), fileName));
     const bytes = await renderWechatCoverCard(background, draft, theme, layout);
-    await writeFile(path.join(home, "media", fileName), bytes, { mode: 0o600 });
+    await writeFile(await artifactPath(path.join(home, "media"), fileName, true), bytes, { mode: 0o600 });
   } catch (error) {
     await removeLocalFile(path.resolve(home, "media"), fileName);
     throw error;
@@ -2519,7 +2517,7 @@ async function generateRightCodesImage(
   if (bytes.length > 30 * 1024 * 1024)
     throw new Error("生成图片超过本地保存限制");
   const fileName = `${draftId}-${crypto.randomUUID()}.png`;
-  await writeFile(path.join(home, "media", fileName), bytes, {
+  await writeFile(await artifactPath(path.join(home, "media"), fileName, true), bytes, {
     flag: "wx",
     mode: 0o600,
   });
@@ -2723,7 +2721,7 @@ async function videoResearchInput(draft: Draft, workspace: Workspace): Promise<V
   const sources = workspace.sources.filter(source => topic?.sourceIds.includes(source.id));
   const originals = await Promise.all(sources.map(async source => {
     if (!source.contentFile || path.basename(source.contentFile) !== source.contentFile) return { sourceId: source.id, text: source.excerpt, limitation: "未归档原文，只有资料摘录与事实字段" };
-    try { return { sourceId: source.id, text: await readFile(path.join(home, "archive", source.contentFile), "utf8") }; }
+    try { return { sourceId: source.id, text: await readFile(await artifactPath(path.join(home, "archive"), source.contentFile), "utf8") }; }
     catch (error) { return { sourceId: source.id, text: source.excerpt, limitation: "归档原文文件不可读，请保留证据边界" }; }
   }));
   const ids = new Set(sources.map(source => source.id));
@@ -2751,7 +2749,7 @@ async function generateVideoTask(draftId: string): Promise<void> {
       const next = await generateWechatCoverAsset(afterCover || draft, configuredImageModel, selectVisualTheme(draft), selectVisualPromptTemplate(draft), feedback);
       if (afterCover) afterCover.wechatCover = next;
       await updateWorkspace(w => { const d = w.drafts.find(d => d.id === draftId); if (d) { d.wechatCover = next; d.channelVariants.video = draftVariant(d); } });
-      return path.join(home, "media", next.fileName);
+      return await artifactPath(path.join(home, "media"), next.fileName);
     }, onPhase: async (phase, attempt) => { await updateWorkspace(w => { const d = w.drafts.find(d => d.id === draftId); if (d?.videoRun) d.videoRun.workflow = workflowAt("video", phase, attempt); }); }, onStage: async stage => { await updateWorkspace(w => { const d = w.drafts.find(entry => entry.id === draftId); if (d?.videoRun) { d.videoRun.stage = stage; d.updatedAt = now(); } }); } });
     const previous = draft.video;
     const saved = await updateWorkspace(async workspace => {
@@ -2797,7 +2795,7 @@ app.get("/videos/:name", async (c) => {
   const name = c.req.param("name");
   if (!/^video_[0-9a-f-]{36}\.(mp4|srt|json)$/i.test(name)) return c.notFound();
   try {
-    const file = path.join(home, "media", name);
+    const file = await artifactPath(path.join(home, "media"), name);
     if (!name.endsWith(".mp4")) return c.body(await readFile(file), 200, { "Content-Type": name.endsWith(".json") ? "application/json" : "application/x-subrip", "Cache-Control": "private, max-age=3600" });
     const { size } = await stat(file);
     const range = c.req.header("range");
@@ -2812,7 +2810,7 @@ app.get("/videos/:name", async (c) => {
       headers["Content-Range"] = `bytes ${start}-${end}/${size}`;
     }
     headers["Content-Length"] = String(end - start + 1);
-    return c.body(Readable.toWeb(createReadStream(file, { start, end })) as ReadableStream<Uint8Array>, range ? 206 : 200, headers);
+    return c.body(Readable.toWeb(createReadStream(file, { start, end })) as unknown as ReadableStream<Uint8Array>, range ? 206 : 200, headers);
   } catch (error) { return c.json({ error: "视频文件不存在，请重新生成。" }, 404); }
 });
 
@@ -2821,7 +2819,7 @@ app.get("/media/:name", async (c) => {
   if (!/^[a-z]+_[0-9a-f-]{36}-[0-9a-f-]{36}\.png$/i.test(name))
     return c.json({ error: "图片不存在。" }, 404);
   try {
-    return c.body(await readFile(path.join(home, "media", name)), 200, {
+    return c.body(await readFile(await artifactPath(path.join(home, "media"), name)), 200, {
       "Content-Type": "image/png",
       "Cache-Control": "private, max-age=3600",
     });
@@ -3118,7 +3116,7 @@ async function collectAndPlan(
             contentWrite = contentWrite
               .then(async () => {
                 await writeFile(
-                  path.join(home, "archive", fileName),
+                  await artifactPath(path.join(home, "archive"), fileName, true),
                   `Source URL: ${sourceUrl}\nFetched at: ${now()}\n\n${fetchedText}\n`,
                   { mode: 0o600 },
                 );
@@ -3602,7 +3600,7 @@ async function processCandidateSources(
         ) {
           try {
             const saved = await readFile(
-              path.join(home, "archive", candidate.contentFile),
+              await artifactPath(path.join(home, "archive"), candidate.contentFile),
               "utf8",
             );
             const savedText = saved
@@ -3629,7 +3627,7 @@ async function processCandidateSources(
           `fetched-${createHash("sha256").update(candidate.url).digest("hex").slice(0, 32)}.txt`;
         if (!candidate.contentFile)
           await writeFile(
-            path.join(home, "archive", fileName),
+            await artifactPath(path.join(home, "archive"), fileName, true),
             `Source URL: ${candidate.url}\nReader: ${article.readerSource === "jina" ? "Jina Reader" : "Direct"}\nFetched at: ${now()}\n\n${article.text}\n`,
             { mode: 0o600 },
           );
@@ -4532,7 +4530,7 @@ async function removeDraftArtifacts(draft: Draft): Promise<void> {
 
 async function removeLocalFile(root: string, name: string): Promise<void> {
   if (path.basename(name) !== name) return;
-  const target = path.resolve(root, name);
+  const target = ["media", "archive", "exports"].includes(path.basename(root)) ? await artifactPath(root, name) : path.resolve(root, name);
   if (!target.startsWith(`${path.resolve(root)}${path.sep}`)) return;
   await unlink(target).catch((error: unknown) => {
     if (error instanceof Error && "code" in error && error.code === "ENOENT")
@@ -6452,7 +6450,7 @@ app.get("/drafts/:id/export", async (c) => {
     ? `\n\n### 自动视觉组\n\n${draft.visualStyleGuide ?? ""}\n\n${draft.images.map((image, index) => `${index + 1}. ${image.role}｜${image.title}\n   文件：${image.fileName}\n   提示词：${image.prompt}`).join("\n\n")}`
     : `\n\n生图提示词：${draft.imagePrompt ?? "未填写"}\n生成图片：${draft.imageFile ?? "未生成"}`;
   const content = `# ${draft.title || topic?.title || "内容草稿"}\n\n发布渠道：${channelLabel(draft.channel)}\n封面标题：${draft.coverTitle}\n公众号作者：${draft.wechatAuthor}\n公众号摘要：${draft.wechatSummary}\n方向：${topic?.direction ?? "AI 深度观察"}\n受众：${draft.audience}\n读者价值：${draft.readerValue}\n\n## 创作卡\n\n默认认知：${brief.commonBelief}\n反常识判断：${brief.counterAngle}\n情绪张力：${brief.emotionalArc}\n读者投射：${brief.readerMirror}\n场景锚点：${brief.sceneAnchor}\n作者态度：${brief.voiceAnchor}\n可截图句：${brief.shareLine}\n\n## 起承转合\n\n起：${brief.opening}\n\n承：${brief.development}\n\n转：${brief.turn}\n\n合：${brief.landing}\n\n## 正文 / 图文页文案\n\n${draft.body}\n\n## 来源\n\n${draft.sources}\n\n## Kuzu 图谱创作线索\n\n${draft.knowledgeContext || "暂无图谱线索"}\n\n## 标签\n\n${draft.tags}\n\n## 素材与配图企划\n\n${draft.visualBrief}${visualSet}\n\n## 证据与边界\n\n核心问题：${draft.paperQuestion}\n\n证据与机制：${draft.paperMethod}\n\n关键变化：${draft.paperFindings}\n\n边界与反证：${draft.paperLimits}\n\n> 本稿由${draft.generation}生成，需人工核验事实、来源、版权与平台规范；不会自动发布。\n`;
-  await writeFile(path.join(home, "exports", `${draft.id}.md`), content, {
+  await writeFile(await artifactPath(path.join(home, "exports"), `${draft.id}.md`, true), content, {
     mode: 0o600,
   });
   c.header("Content-Type", "text/markdown; charset=utf-8");
@@ -6474,7 +6472,7 @@ app.get("/drafts/:id/package", async (c) => {
     const bundle = await videoBundleFiles(draft.video, path.join(home, "media"));
     const zip = await JSZip.loadAsync(bundle.project);
     zip.file("video.mp4", bundle.movie); zip.file("subtitles.srt", bundle.subtitles); zip.file("plan.json", bundle.plan);
-    zip.file("cover.png", await readFile(path.join(home, "media", draft.wechatCover.fileName)));
+    zip.file("cover.png", await readFile(await artifactPath(path.join(home, "media"), draft.wechatCover.fileName)));
     zip.file("发布文案.txt", `${draft.title}\n\n${draft.wechatSummary}\n\n${draft.body}\n\n${draft.tags}\n\n来源：\n${draft.sources}`);
     zip.file("说明.txt", "DSH基于文章与研究资料，加载ManimGL skill后自主设计和编写的解释性动画；龙小夏中文配音，封面首段1秒静音，幕级声画同步与字时间戳字幕。事实、分镜和封面需人工核对。技能包含CC BY-NC-SA 4.0材料，署名与许可见ATTRIBUTION.txt和skills目录。ManimGL 1.7.2: manimgl render_scene.py DraftVideoScene -w --resolution 1080x1920（custom_config.yml中配置camera.fps: 30）。字体在scene.py中配置。最终配音成片执行python3 render_delivery.py复现。技术参考与许可见skills/manimgl-best-practices/SKILL.md和LICENSE.txt。");
     const archive = await zip.generateAsync({ type: "nodebuffer" });
@@ -6635,7 +6633,7 @@ app.get("/drafts/:id/package", async (c) => {
     const fileName = path.basename(image.fileName);
     if (!/^[a-z]+_[0-9a-f-]+-[0-9a-f-]+\.png$/i.test(fileName)) continue;
     try {
-      const bytes = await readFile(path.join(home, "media", fileName));
+      const bytes = await readFile(await artifactPath(path.join(home, "media"), fileName));
       const sequence = String(index + 1).padStart(2, "0");
       const title = safePackageName(image.title || "配图");
       zip.file(`图片/${sequence}-${title}.png`, bytes);
@@ -6712,7 +6710,7 @@ async function normalizedPackageImage(
   const safeFileName = path.basename(fileName);
   if (!/^[a-z]+_[0-9a-f-]+-[0-9a-f-]+\.png$/i.test(safeFileName))
     throw new Error("图片文件名无效。");
-  const source = path.resolve(home, "media", safeFileName);
+  const source = await artifactPath(path.join(home, "media"), safeFileName);
   const root = path.resolve(home, "media");
   if (!source.startsWith(`${root}${path.sep}`))
     throw new Error("图片路径超出媒体目录。");

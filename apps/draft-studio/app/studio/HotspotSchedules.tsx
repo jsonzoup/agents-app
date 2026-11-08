@@ -1,0 +1,18 @@
+"use client";
+import { useEffect, useState } from "react";
+import { studioRequest, post } from "./api";
+
+type Schedule = { id: string; revision: number; data: { enabled: boolean; direction?: string; times: string[]; promotionThreshold: number; nextAt: string; lastRunId?: string } };
+export default function HotspotSchedules({ onRun }: { onRun: (id: string) => void }) {
+ const [items,setItems]=useState<Schedule[]>([]),[adding,setAdding]=useState(false),[error,setError]=useState("");
+ const load=async()=>{const result=await studioRequest<{items:Schedule[]}>("/hotspot-schedules?limit=100");setItems(result.items);};
+ useEffect(()=>{void load().catch(e=>setError(e.message));},[]);
+ return <section><div className="ds-heading"><div><h3>热点嗅探任务</h3><p className="ds-muted">每个任务独立设置关注方向和每天的时间；已有执行不会因修改计划而中断。</p></div><button onClick={()=>setAdding(true)}>新增嗅探任务</button></div>{error && <p role="alert" className="ds-error">{error}</p>}{items.map(item=><Card key={`${item.id}:${item.revision}`} item={item} onSaved={load} onRun={onRun}/>)}{adding && <Card onSaved={async()=>{setAdding(false);await load();}} onRun={onRun} onClose={()=>setAdding(false)}/>}</section>;
+}
+function Card({item,onSaved,onRun,onClose}:{item?:Schedule;onSaved:()=>Promise<void>;onRun:(id:string)=>void;onClose?:()=>void}) {
+ const [id]=useState(()=>item?.id??crypto.randomUUID()),[direction,setDirection]=useState(item?.data.direction??""),[enabled,setEnabled]=useState(item?.data.enabled??true),[times,setTimes]=useState(item?.data.times??["09:00"]),[threshold,setThreshold]=useState(item?.data.promotionThreshold??10),[busy,setBusy]=useState(false),[error,setError]=useState("");
+ const act=async(fn:()=>Promise<void>)=>{setBusy(true);setError("");try{await fn();}catch(e){setError((e as Error).message);}finally{setBusy(false);}};
+ return <details className="ds-card" open={!item}><summary>{id==="default"?"默认 AI 热点嗅探":direction||"新嗅探任务"} · {enabled?"已开启":"已关闭"}</summary><form className="ds-form" onSubmit={e=>{e.preventDefault();void act(async()=>{await studioRequest(`/hotspot-schedules/${id}`,{method:"PUT",body:JSON.stringify({expectedRevision:item?.revision??0,value:{enabled,direction,times,promotionThreshold:threshold}})});await onSaved();});}}>
+ <label>关注方向（留空关注 AI 全局）<input value={direction} maxLength={300} onChange={e=>setDirection(e.target.value)}/></label><fieldset><legend>每天嗅探时间（北京时间）</legend>{times.map((t,i)=><div className="ds-actions" key={i}><input type="time" required aria-label={`嗅探时间 ${i+1}`} value={t} onChange={e=>setTimes(old=>old.map((v,n)=>n===i?e.target.value:v))}/><button type="button" disabled={times.length===1} onClick={()=>setTimes(old=>old.filter((_,n)=>n!==i))}>删除</button></div>)}<button type="button" disabled={times.length>=8} onClick={()=>setTimes(old=>[...old,""])}>添加时间</button></fieldset>
+ <label>知识源贡献门槛<input type="number" min={3} max={100} value={threshold} onChange={e=>setThreshold(Number(e.target.value))}/></label><label><input type="checkbox" checked={enabled} onChange={e=>setEnabled(e.target.checked)}/> 自动执行</label>{item?.data.enabled && <small>下次：{new Date(item.data.nextAt).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai"})}（北京时间）</small>}{error && <p className="ds-error" role="alert">{error}</p>}<div className="ds-actions"><button className="ds-primary" disabled={busy}>保存任务</button>{item && <button type="button" disabled={busy} onClick={()=>void act(async()=>{const result=await post<{run:{id:string}}>(`/hotspot-schedules/${id}/run`,{idempotencyKey:crypto.randomUUID()});onRun(result.run.id);})}>立即嗅探已保存任务</button>}{item?.data.lastRunId && <button type="button" onClick={()=>onRun(item.data.lastRunId!)}>查看最近工作</button>}{onClose && <button type="button" onClick={onClose}>取消</button>}</div></form></details>;
+}

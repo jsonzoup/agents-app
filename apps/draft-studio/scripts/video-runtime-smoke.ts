@@ -1,0 +1,10 @@
+import {mkdtemp,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {spawn} from 'node:child_process';
+import {containerRenderInvocation} from '../server/render-isolation';
+const work=await mkdtemp(path.join(tmpdir(),'studio-render-smoke-'));
+await writeFile(path.join(work,'scene.py'),'from manimlib import *\nclass Smoke(Scene):\n    def construct(self):\n        self.camera.frame.set_shape(8,128/9)\n        label=Text("中文渲染",font="Noto Sans CJK SC",font_size=40)\n        self.play(FadeIn(label),run_time=1)\n        self.play(ApplyMethod(label.shift,UP),run_time=1)\n');
+const call=containerRenderInvocation(work,[path.join(work,'scene.py'),'Smoke','-w','--resolution','270x480','--video_dir',work,'--file_name','smoke'],process.env.MANIMGL_CONTAINER_IMAGE!);
+console.log(JSON.stringify({work}));
+const child=spawn(call.command,call.args,{stdio:'inherit',windowsHide:true});const timer=setTimeout(()=>child.kill(),90000);child.on('exit',code=>{clearTimeout(timer);process.exitCode=code??1;});

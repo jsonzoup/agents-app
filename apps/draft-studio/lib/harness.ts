@@ -114,6 +114,7 @@ export async function runHarnessResearch(
     const childEnv = { ...process.env };
     for (const key of [
       "QWEN_TTS_API_KEY",
+      "EMBEDDING_API_KEY",
       "DASHSCOPE_API_KEY",
       "OPENAI_API_KEY",
       "OPENAI_IMAGE_GENERATIONS_URL",

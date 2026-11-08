@@ -1,6 +1,6 @@
 "use client";
 
-import { MarkdownText } from "@deepseek-ai/dsh-client-ui-primitives/markdown/MarkdownText";
+import { MarkdownText } from "@deepseek-ai/dsh-client-ui-primitives";
 
 const labels = {
   code: { copyLabel: "复制代码", copiedLabel: "已复制" },

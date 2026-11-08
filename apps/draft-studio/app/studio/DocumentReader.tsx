@@ -1,0 +1,18 @@
+"use client";
+import { useEffect, useRef, useState } from "react";
+import { studioRequest } from "./api";
+
+type Original = { data: { title: string; url: string; version: number; publishedAt?: string; fetchedAt: string; author?: string; paragraphs: { id: string; text: string; page?: number }[] }; classification?: { lenses: string[]; topics: string[]; rationale: string; coverageGaps: string[] } };
+const lensLabels: Record<string, string> = { researcher: "研究", product: "产品", investor: "投资", developer: "开发", ceo: "经营", educator: "传播", enthusiast: "体验" };
+export default function DocumentReader({ id, latest, onClose }: { id: string; latest: number; onClose: () => void }) {
+  const [version, setVersion] = useState(latest), [original, setOriginal] = useState<Original>(), [error, setError] = useState("");
+  useEffect(() => { let active = true; setOriginal(undefined); setError(""); void studioRequest<Original>(`/documents/${id}?version=${version}`).then(value => { if (active) setOriginal(value); }).catch(error => { if (active) setError(error.message); }); return () => { active = false; }; }, [id, version]);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const close = useRef(onClose); close.current = onClose;
+  useEffect(() => {
+    const element = dialog.current, previous = document.activeElement as HTMLElement | null;
+    element?.showModal(); const overflow = document.body.style.overflow; document.body.style.overflow = "hidden";
+    return () => { element?.close(); document.body.style.overflow = overflow; previous?.focus(); };
+  }, []);
+  return <dialog ref={dialog} className="ds-document-drawer ds-shell" aria-label="归档原文" onCancel={event => { event.preventDefault(); close.current(); }} onClick={event => { if (event.target === event.currentTarget) { const rect = event.currentTarget.getBoundingClientRect(); if (event.clientX < rect.left) close.current(); } }}><article className="ds-card" aria-label="归档原文"><div className="ds-heading"><h2>{original?.data.title ?? "读取原文…"}</h2><button onClick={onClose}>关闭</button></div><label>原文版本 <input type="number" min={1} max={latest} value={version} aria-label="原文版本" onChange={event => { const value = Number(event.target.value); if (Number.isInteger(value) && value >= 1 && value <= latest) setVersion(value); }}/><small> / {latest}</small></label>{error && <p role="alert" className="ds-error">{error}</p>}{original && <><p><a className="ds-source-link" href={original.data.url} target="_blank" rel="noreferrer">查看公开原文 ↗</a></p><small>{original.data.author && `${original.data.author} · `}{original.data.publishedAt ? `发布于 ${new Date(original.data.publishedAt).toLocaleDateString("zh-CN")}` : "发布时间未知"} · 归档于 {new Date(original.data.fetchedAt).toLocaleString("zh-CN")}</small>{original.classification ? <section className="ds-card"><div className="ds-actions">{original.classification.lenses.map(lens => <span key={lens} className="ds-tag">{lensLabels[lens] ?? lens}</span>)}</div><p>{original.classification.topics.join(" · ")}</p><p>{original.classification.rationale}</p>{original.classification.coverageGaps.length > 0 && <><h3>资料尚未覆盖</h3><ul>{original.classification.coverageGaps.map(gap => <li key={gap}>{gap}</li>)}</ul></>}</section> : <p className="ds-muted">本版本尚未按正文分类。站点所属领域不会自动替代资料分类。</p>}{original.data.paragraphs.map(paragraph => <section id={`original-${paragraph.id}`} key={paragraph.id} className="ds-original-paragraph"><small>{paragraph.page ? `第 ${paragraph.page} 页 · ` : ""}{paragraph.id}</small><p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{paragraph.text}</p></section>)}</>}</article></dialog>;
+}

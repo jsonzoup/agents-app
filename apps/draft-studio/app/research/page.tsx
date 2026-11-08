@@ -1,5 +1,2 @@
-import { redirect } from "next/navigation";
-
-export default function ResearchRedirect() {
-  redirect("/");
-}
+import { ResearchPage } from "../studio/Pages";
+export default ResearchPage;

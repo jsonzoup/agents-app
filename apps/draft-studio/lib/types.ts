@@ -288,6 +288,7 @@ export type KnowledgeEntity = {
   name: string;
   type: string;
   summary: string;
+  aliases?: string[];
   sourceIds: string[];
   updatedAt: string;
 };

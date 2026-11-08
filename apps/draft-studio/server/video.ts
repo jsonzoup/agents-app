@@ -1,3 +1,4 @@
+import { artifactPath } from "../lib/artifact-storage";
 import { auditGenerated } from "./quality-review";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -9,6 +10,7 @@ import { directVideo, videoContextDigest, manimSkillRevision, type VideoDirector
 import type { Draft, DraftVideo } from "../lib/types";
 import { voiceDelivery } from "./video-delivery";
 import { videoSourceText } from "../lib/video";
+import { renderInvocation } from "./render-isolation";
 
 const activeChildren = new Set<ReturnType<typeof spawn>>();
 process.once("exit", () => {
@@ -162,7 +164,7 @@ SCENES_IN_ORDER = [DraftVideoScene]
     if (!(await lstat(rendered)).isFile() || (await lstat(rendered)).isSymbolicLink()) throw new Error("视频输出必须为任务目录中的常规文件。");
     await options.onPhase?.("voice");
     await stage("正在合成配音、嵌入封面首帧并对齐字幕");
-    const coverFile = options.coverFile || (draft.wechatCover ? path.join(mediaRoot, draft.wechatCover.fileName) : undefined);
+    const coverFile = options.coverFile || (draft.wechatCover ? await artifactPath(mediaRoot, draft.wechatCover.fileName) : undefined);
     if (!coverFile) throw new Error("请先生成视频封面，再合成首帧。");
     const delivery = await voiceDelivery({ movie: rendered, cover: coverFile, scenes: directed.scenes, work, command: runVideoCommand, probe: captureVideoProbe, onStage: stage });
     await options.onPhase?.("delivery");
@@ -186,13 +188,13 @@ SCENES_IN_ORDER = [DraftVideoScene]
     await addSkillFiles(project, path.join(work, "skills/manimgl-best-practices"), "skills/manimgl-best-practices");
     await addSkillFiles(project, path.join(work, "editorial-skill"), "editorial-skill");
     project.file("ATTRIBUTION.txt", `ManimGL skill: adithya-s-k/manim_skill @ ${manimSkillRevision}\n3Blue1Brown / Grant Sanderson; Adithya S Kolavi\nCC BY-NC-SA 4.0; see skills/manimgl-best-practices/LICENSE.txt\nManimGL engine: MIT.\n`);
-    await copyFile(delivery.movie, path.join(mediaRoot, output.fileName));
-    await writeFile(path.join(mediaRoot, output.subtitleFile), srt);
-    await writeFile(path.join(mediaRoot, output.planFile), JSON.stringify(plan, null, 2));
-    await writeFile(path.join(mediaRoot, output.projectFile), await project.generateAsync({ type: "nodebuffer" }));
+    await copyFile(delivery.movie, await artifactPath(mediaRoot, output.fileName, true));
+    await writeFile(await artifactPath(mediaRoot, output.subtitleFile, true), srt);
+    await writeFile(await artifactPath(mediaRoot, output.planFile, true), JSON.stringify(plan, null, 2));
+    await writeFile(await artifactPath(mediaRoot, output.projectFile, true), await project.generateAsync({ type: "nodebuffer" }));
     return { ...output, audio: true, engine: "dsh-manim", style: directed.style, contextDigest: options.input ? videoContextDigest(options.input) : undefined, sourceText: videoSourceText(draft), duration: actualDuration, createdAt: new Date().toISOString() };
   } catch (error) {
-    await Promise.all(Object.values(output).map(name => rm(path.join(mediaRoot, name), { force: true })));
+    await Promise.all(Object.values(output).map(async name => rm(await artifactPath(mediaRoot, name), { force: true })));
     throw error;
   } finally { await rm(work, { recursive: true, force: true }); }
 }
@@ -219,21 +221,13 @@ export function constrainedRender(binary: string, args: string[], work: string):
 }
 
 async function executeConstrainedRender(binary: string, args: string[], work: string): Promise<void> {
-  if (process.platform !== "darwin") throw new Error("生成代码渲染目前需要macOS sandbox-exec；不支持的平台停止执行，不回退为无隔离运行。");
-  const realBin = await realpath(binary);
-  const pythonPath = path.join(path.dirname(binary), "python");
-  const python = await realpath(pythonPath);
-  const pythonLink = (await lstat(pythonPath)).isSymbolicLink() ? path.resolve(path.dirname(pythonPath), await readlink(pythonPath)) : python;
-  const quote = (value: string) => JSON.stringify(value);
-  const policy = `(version 1)(allow default)(deny network*)(deny signal)(deny file-write*)(deny file-read* (subpath "/Users") (subpath "/private/var") (subpath "/Volumes"))(allow file-read* (subpath ${quote(work)}) (subpath ${quote(path.resolve(path.dirname(realBin), ".."))}) (subpath ${quote(path.resolve(path.dirname(python), ".."))}) (subpath ${quote(path.resolve(path.dirname(pythonLink), ".."))}) (subpath "/System/Library/Fonts") (subpath "/Library/Fonts"))(allow file-read-metadata)(allow file-write* (subpath ${quote(work)}) (literal "/dev/null"))`;
-  const sandboxFile = path.join(work, "render.sb");
-  await writeFile(sandboxFile, policy);
-  await runVideoCommand("/usr/bin/sandbox-exec", ["-f", sandboxFile, binary, ...args], work);
+  const invocation = await renderInvocation(binary, args, work);
+  await runVideoCommand(invocation.command, invocation.args, work);
 }
 
 /** Return the exact generated project, rather than a repository template. */
 export async function videoBundleFiles(video: DraftVideo, mediaRoot: string) {
   if (!video.projectFile || video.engine !== "dsh-manim") throw new Error("旧字幕视频需要通过DSH重新生成后导出。");
-  const [movie, subtitles, plan, project] = await Promise.all([readFile(path.join(mediaRoot, video.fileName)), readFile(path.join(mediaRoot, video.subtitleFile)), readFile(path.join(mediaRoot, video.planFile)), readFile(path.join(mediaRoot, video.projectFile))]);
+  const [movie, subtitles, plan, project] = await Promise.all([readFile(await artifactPath(mediaRoot, video.fileName)), readFile(await artifactPath(mediaRoot, video.subtitleFile)), readFile(await artifactPath(mediaRoot, video.planFile)), readFile(await artifactPath(mediaRoot, video.projectFile))]);
   return { movie, subtitles, plan, project };
 }

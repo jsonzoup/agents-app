@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="432" height="112" viewBox="0 0 432 112" fill="none" role="img" aria-labelledby="title desc">
+  <title id="title">熵衍之墨 · Draft Studio</title>
+  <desc id="desc">散落的几何墨点汇成一滴墨，留白形成书写的笔尖。</desc>
+  <g transform="translate(12 12) scale(1.375)">
+    <path d="M35 7C34 18 14 25 14 40a19 19 0 0 0 38 0C52 26 40 18 35 7Z" fill="#202622"/>
+    <path d="m25 46 16-20-7 24-4-8-5 4Z" fill="#FAF8F3"/>
+    <circle cx="14" cy="16" r="4" fill="#B66846"/>
+    <circle cx="7" cy="27" r="2.5" fill="#202622"/>
+    <circle cx="24" cy="8" r="2" fill="#202622"/>
+  </g>
+  <text x="120" y="57" fill="#202622" font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="34" font-weight="600" letter-spacing="4">熵衍之墨</text>
+  <text x="122" y="85" fill="#72766E" font-family="Segoe UI, Arial, sans-serif" font-size="17" letter-spacing="1.5">Draft Studio</text>
+</svg>

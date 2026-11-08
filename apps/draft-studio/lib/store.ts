@@ -2,6 +2,8 @@ import { xiaohongshuPlainText } from "./channel-text";
 import { channelLabel } from "./wechat";
 import {
   mkdir,
+  copyFile,
+  chmod,
   open,
   readFile,
   rename,
@@ -9,7 +11,11 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
-import os from "node:os";
+import { constants } from "node:fs";
+import { createHash } from "node:crypto";
+import { WorkspaceDatabase } from "./workspace-database";
+import { home, workspaceDatabasePath } from "./storage-layout";
+export { home, workspaceDatabasePath } from "./storage-layout";
 import { z } from "zod";
 import type { Direction, Workspace, SourceSite } from "./types";
 import { blankCreativeBrief } from "./editorial";
@@ -19,10 +25,7 @@ import {
 } from "./knowledge-model";
 import { defaultTopicMix, directions } from "./topics";
 
-export const home = path.resolve(
-  process.env.DRAFT_STUDIO_HOME?.trim() || path.join(os.homedir(), "xhs-home"),
-);
-const dbPath = path.join(home, "workspace.json");
+const legacyPath = path.join(home, "workspace.json");
 let queue: Promise<unknown> = Promise.resolve();
 let boot: Promise<void> | undefined;
 
@@ -802,19 +805,19 @@ export function ensureHome(): Promise<void> {
       "media",
       "exports",
       "skills",
+      "db",
+      "backups",
     ]) {
       await mkdir(path.join(home, dir), { recursive: true });
     }
-    try {
-      await readFile(dbPath, "utf8");
-    } catch (error) {
-      if (errorCode(error) !== "ENOENT") throw error;
-      await withDiskLock(async () => {
-        try {
-          await readFile(dbPath, "utf8");
-        } catch (missing) {
-          if (errorCode(missing) !== "ENOENT") throw missing;
-          await writeWorkspaceFile({
+    await withDiskLock(async () => {
+      const database = new WorkspaceDatabase(workspaceDatabasePath);
+      try {
+        if (database.initialized) return;
+        let text: string | undefined;
+        try { text = await readFile(legacyPath, "utf8"); }
+        catch (error) { if (errorCode(error) !== "ENOENT") throw error; }
+        const raw = text === undefined ? {
             version: 2,
             sources: [],
             topics: [],
@@ -830,18 +833,51 @@ export function ensureHome(): Promise<void> {
               topicMix: defaultTopicMix,
               autoCollect: false,
             },
-          });
+          } : JSON.parse(text);
+        if (raw.version === 1) Object.assign(raw, {
+          version: 2, sites: defaultSites, runs: [], topicRuns: [], entities: [], relations: [],
+          settings: { frequencyHours: 24, topicsPerRun: 6, topicMix: defaultTopicMix, autoCollect: false },
+        });
+        const parsed = workspaceSchema.safeParse(raw);
+        if (!parsed.success) throw new Error("本地工作区数据格式无效，未覆盖现有文件。");
+        let backup: string | undefined;
+        let sha256: string | undefined;
+        if (text !== undefined) {
+          sha256 = createHash("sha256").update(text).digest("hex");
+          await mkdir(path.join(home, "backups"), { recursive: true });
+          backup = `backups/${new Date().toISOString().slice(0, 10)}/workspace-before-sqlite-${crypto.randomUUID()}.json`;
+          await mkdir(path.dirname(path.join(home, backup)), { recursive: true });
+          await copyFile(legacyPath, path.join(home, backup), constants.COPYFILE_EXCL);
+          await chmod(path.join(home, backup), 0o600);
+          if (createHash("sha256").update(await readFile(path.join(home, backup))).digest("hex") !== sha256)
+            throw new Error("旧工作区备份校验失败，未导入数据库。");
         }
-      });
-    }
-  })();
+        database.initialize(parsed.data, { backup, sha256 });
+        // Full round-trip validation and the marker are part of the same transaction.
+      } finally { database.close(); }
+      await chmod(workspaceDatabasePath, 0o600);
+    });
+  })().catch(error => { boot = undefined; throw error; });
   return boot;
 }
 
-async function writeWorkspaceFile(data: Workspace): Promise<void> {
-  const temp = `${dbPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  await writeFile(temp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-  await rename(temp, dbPath);
+async function writeWorkspaceFile(data: Workspace, revision?: number): Promise<void> {
+  const database = new WorkspaceDatabase(workspaceDatabasePath);
+  try { database.save(data, revision ?? database.revision); }
+  finally { database.close(); }
+}
+
+function readWorkspaceSnapshot() {
+  const database = new WorkspaceDatabase(workspaceDatabasePath);
+  try { return database.read(); }
+  finally { database.close(); }
+}
+
+export async function workspaceStorageStatus() {
+  await ensureHome();
+  const database = new WorkspaceDatabase(workspaceDatabasePath);
+  try { return database.status(); }
+  finally { database.close(); }
 }
 
 async function writeRecord(
@@ -871,23 +907,26 @@ function draftMarkdown(
   return `# ${draft.title || topic?.title || "内容草稿"}\n\n发布渠道：${channelLabel(draft.channel)}\n方向：${topic?.direction ?? "AI 深度观察"}\n所属选题：${topic?.title ?? "未关联"}\n封面标题：${draft.coverTitle}\n作者：${draft.wechatAuthor}\n摘要：${draft.wechatSummary}\n读者：${draft.audience}\n读者价值：${draft.readerValue}\n\n## 创作卡\n\n默认认知：${brief.commonBelief}\n反常识判断：${brief.counterAngle}\n情绪张力：${brief.emotionalArc}\n读者投射：${brief.readerMirror}\n场景锚点：${brief.sceneAnchor}\n作者态度：${brief.voiceAnchor}\n可截图句：${brief.shareLine}\n\n## 起承转合\n\n起：${brief.opening}\n\n承：${brief.development}\n\n转：${brief.turn}\n\n合：${brief.landing}\n\n## 正文\n\n${draft.body}\n\n## 来源\n\n${draft.sources}\n\n## Kuzu 图谱创作线索\n\n${draft.knowledgeContext || "暂无图谱线索"}\n\n## 标签\n\n${draft.tags}\n\n## 素材企划\n\n${draft.visualBrief}${visualSet}\n\n## 证据与边界\n\n核心问题：${draft.paperQuestion}\n\n证据与机制：${draft.paperMethod}\n\n关键变化：${draft.paperFindings}\n\n边界与反证：${draft.paperLimits}\n\n## 人工自查\n\n${draft.checklist.map((item) => `- [x] ${item}`).join("\n")}\n\n来源生成方式：${draft.generation}\n最后修改：${draft.updatedAt}\n`;
 }
 
-async function writeMirrors(data: Workspace): Promise<void> {
+async function writeMirrors(data: Workspace, previous?: Workspace): Promise<void> {
+  const old = Object.fromEntries((["sources", "topics", "drafts"] as const).map(collection => [collection, new Map(previous?.[collection].map(item => [item.id, item]))]));
+  const changed = (collection: "sources" | "topics" | "drafts", item: { id: string }) =>
+    !previous || JSON.stringify(old[collection].get(item.id)) !== JSON.stringify(item);
   const operations = [
-    ...data.sources.map((item) =>
+    ...data.sources.filter(item => changed("sources", item)).map((item) =>
       writeRecord(
         "archive",
         `${item.id}.json`,
         `${JSON.stringify(item, null, 2)}\n`,
       ),
     ),
-    ...data.topics.map((item) =>
+    ...data.topics.filter(item => changed("topics", item)).map((item) =>
       writeRecord(
         "topics",
         `${item.id}.json`,
         `${JSON.stringify(item, null, 2)}\n`,
       ),
     ),
-    ...data.drafts.map((item) =>
+    ...data.drafts.filter(item => changed("drafts", item) || (previous && data.topics.some(topic => topic.id === item.topicId && changed("topics", topic)))).map((item) =>
       writeRecord(
         "drafts",
         `${item.id}.md`,
@@ -901,40 +940,13 @@ async function writeMirrors(data: Workspace): Promise<void> {
   const results = await Promise.allSettled(operations);
   if (results.some((result) => result.status === "rejected"))
     console.warn(
-      "[draft-studio] Some entity mirror files could not be refreshed; workspace.json remains authoritative.",
+      "[draft-studio] Some entity mirror files could not be refreshed; workspace.sqlite remains authoritative.",
     );
 }
 
 export async function readWorkspace(): Promise<Workspace> {
   await ensureHome();
-  const raw = JSON.parse(await readFile(dbPath, "utf8"));
-  if (raw?.version === 1) {
-    return withDiskLock(async () => {
-      const latest = JSON.parse(await readFile(dbPath, "utf8"));
-      if (latest?.version === 1) {
-        Object.assign(latest, {
-          version: 2,
-          sites: defaultSites,
-          runs: [],
-          topicRuns: [],
-          entities: [],
-          relations: [],
-          settings: {
-            frequencyHours: 24,
-            topicsPerRun: 6,
-            topicMix: defaultTopicMix,
-            autoCollect: false,
-          },
-        });
-      }
-      const migrated = workspaceSchema.safeParse(latest);
-      if (!migrated.success)
-        throw new Error("本地工作区数据格式无效，未覆盖现有文件。");
-      if (latest.version === 2 && raw.version === 1)
-        await writeWorkspaceFile(migrated.data);
-      return migrated.data;
-    });
-  }
+  const raw = readWorkspaceSnapshot().workspace;
   const rawTopicMix = raw.settings?.topicMix;
   const needsHumanitiesTopicMigration =
     !rawTopicMix ||
@@ -1098,22 +1110,8 @@ export async function updateWorkspace<T>(
   await ensureHome();
   const run = queue.then(() =>
     withDiskLock(async () => {
-      const raw = JSON.parse(await readFile(dbPath, "utf8"));
-      if (raw?.version === 1)
-        Object.assign(raw, {
-          version: 2,
-          sites: defaultSites,
-          runs: [],
-          topicRuns: [],
-          entities: [],
-          relations: [],
-          settings: {
-            frequencyHours: 24,
-            topicsPerRun: 6,
-            topicMix: defaultTopicMix,
-            autoCollect: false,
-          },
-        });
+      const snapshot = readWorkspaceSnapshot();
+      const raw = snapshot.workspace;
       const parsed = workspaceSchema.safeParse(raw);
       if (!parsed.success)
         throw new Error("本地工作区数据格式无效，拒绝写入。");
@@ -1124,8 +1122,8 @@ export async function updateWorkspace<T>(
         const variant = draft.channelVariants.xiaohongshu;
         if (variant) variant.body = xiaohongshuPlainText(variant.body);
       }
-      await writeWorkspaceFile(data);
-      if (options.writeMirrors !== false) await writeMirrors(data);
+      await writeWorkspaceFile(data, snapshot.revision);
+      if (options.writeMirrors !== false) await writeMirrors(data, raw);
       return result;
     }),
   );

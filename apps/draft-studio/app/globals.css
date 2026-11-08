@@ -1,4 +1,13 @@
-@import "tailwindcss";
+@import "tailwindcss" source(none);
+@import "../lib/dsh-ui/vendor/packages/client/ui-theme/src/styles/base.css";
+@import "../lib/dsh-ui/vendor/packages/client/ui-theme/src/styles/corner-shape.css";
+@import "../lib/dsh-ui/vendor/packages/client/ui-theme/src/styles/design-platform.css";
+@import "../lib/dsh-ui/vendor/packages/client/ui-theme/src/styles/focus.css";
+@import "../lib/dsh-ui/vendor/packages/client/ui-theme/src/styles/scrollbar.css";
+@import "../lib/dsh-ui/vendor/packages/client/ui-theme/src/styles/gradient-shadow-text.css";
+@import "../lib/dsh-ui/vendor/packages/client/ui-theme/src/styles/shiki.css";
+@source "./";
+@source "../lib";
 
 :root {
   --ink: #202a27;
@@ -6975,3 +6984,144 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
   .generation-flow-steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 10px; }
   .generation-flow-step:not(:last-child)::after { display: none; }
 }
+/* DSH owns palette, typography, radii, elevation, markdown and control styles.
+   The Studio adapter sets only embedded layout and explicitly requested accents. */
+.ds-conversation { --dsh-content-font-size:14px; --dsh-content-font-size-secondary:13px; --dsh-content-font-delta:0px; --dsh-content-font-delta-secondary:0px; font-family:var(--dsw-font-family); color:var(--dsw-alias-label-primary); background:var(--dsw-alias-bg-base); }
+.ds-native-transcript { display:flex; flex-direction:column; min-height:0; }
+.ds-harness-chat { display:flex; flex-direction:column; flex:1; min-height:0; }
+[data-conversation-scroll] .ds-harness-chat { flex:1 0 auto; min-height:auto; }
+.ds-native-transcript > .ds-chat-empty { margin:20px 16px; }
+/* Let long user messages use the embedded chat column instead of the DSH desktop cap. */
+.ds-native-user-content { width:fit-content; min-width:0; max-width:92%; }
+.ds-native-user-content > div { max-width:100%; }
+.ds-native-user-content > div > div { box-sizing:border-box; }
+.ds-native-composer { flex-shrink:0; padding:8px 0; }
+.ds-native-composer [data-composer-card] { min-width:0; }
+.ds-native-composer [data-composer-dock]:empty { display:none; }
+.ds-native-composer .ds-attachment-chips { display:flex; flex-wrap:wrap; gap:6px; padding:0 14px; }
+.ds-native-composer .ds-attachment-chips button { display:flex; align-items:center; gap:6px; max-width:100%; padding:4px 8px; border:0; border-radius:var(--dsw-radius-sm); background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-secondary); font-size:12px; overflow-wrap:anywhere; }
+.ds-native-question { position:relative; flex-shrink:0; padding:8px 0; }
+.ds-native-question > [data-question-key] { padding:0; }
+.ds-native-question > [data-question-key] > section { max-height:none; box-shadow:none; border:1px solid var(--dsw-alias-border-l2-darkmode-thin); }
+.ds-question-reopen { margin:0 16px; padding:10px 14px; border:0; border-radius:var(--dsw-radius-md); background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-secondary); text-align:left; }
+.ds-chat-identity { display:grid; gap:1px; }
+.ds-conversation > header { flex:none; padding:12px 16px; border-bottom:0.5px solid var(--dsw-alias-border-l3); }
+.ds-conversation > header strong { font-size:14px; font-weight:500; }
+.ds-conversation > header small { font-size:11px; color:var(--dsw-alias-label-tertiary); }
+.ds-conversation > header .ds-icon-button { border:0; background:transparent; color:var(--dsw-alias-label-tertiary); padding:6px; }
+.ds-native-question small { color:inherit; font-size:inherit; }
+.ds-native-composer { --dsw-alias-button-info-fill:#9987d3; --dsw-alias-button-info-hover:#8874c4; }
+
+.ds-source-conversation { position:fixed; z-index:60; top:12px; bottom:12px; right:12px; width:min(620px,calc(100vw - 24px)); background:var(--dsw-alias-bg-base,#fff); border:1px solid #e5e5e5; border-radius:18px; box-shadow:0 16px 60px #0002; display:flex; flex-direction:column; overflow:hidden; }
+.ds-source-close { align-self:flex-end; margin:8px 12px 0; }
+.ds-source-conversation > .ds-conversation { flex:1; min-height:0; }
+.ds-source-statuses { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.ds-source-status { display:inline-flex; align-items:center; gap:6px; padding:4px 9px; border:1px solid var(--source-status-border,#dce1e7); border-radius:999px; background:var(--source-status-bg,#f3f5f7); color:var(--source-status-fg,#4b5563); font-size:12px; font-weight:500; line-height:1.4; white-space:nowrap; }
+.ds-source-status-dot { width:6px; height:6px; flex:none; border-radius:50%; background:currentColor; }
+.ds-source-status[data-tone="pending"] { --source-status-fg:#854d0e; --source-status-bg:#fef9c3; --source-status-border:#eadb8d; }
+.ds-source-status[data-tone="running"] { --source-status-fg:#1d4ed8; --source-status-bg:#eff6ff; --source-status-border:#bfdbfe; }
+.ds-source-status[data-tone="success"] { --source-status-fg:#166534; --source-status-bg:#f0fdf4; --source-status-border:#bbf7d0; }
+.ds-source-status[data-tone="excluded"] { --source-status-fg:#b91c1c; --source-status-bg:#fef2f2; --source-status-border:#fecaca; }
+.ds-source-status[data-tone="warning"] { --source-status-fg:#9a3412; --source-status-bg:#fff7ed; --source-status-border:#fed7aa; }
+.ds-source-status[data-tone="muted"] { --source-status-fg:#4b5563; --source-status-bg:#f3f4f6; --source-status-border:#d1d5db; }
+.ds-source-status[data-tone="enabled"] { --source-status-fg:#0f766e; --source-status-bg:#f0fdfa; --source-status-border:#99f6e4; }
+.ds-source-status[data-tone="stopping"] { --source-status-fg:#9d174d; --source-status-bg:#fdf2f8; --source-status-border:#fbcfe8; }
+.ds-source-status[data-tone="waiting"] { --source-status-fg:#6d28d9; --source-status-bg:#f5f3ff; --source-status-border:#ddd6fe; }
+.ds-schedule-times { min-width: 0; margin: 0; padding: 16px; border: 1px solid var(--ds-border, #e4e7ec); border-radius: 12px; display: grid; gap: 12px; }
+.ds-schedule-times legend { padding: 0 6px; font-size: 13px; font-weight: 600; }
+.ds-schedule-time-list { display: flex; flex-wrap: wrap; gap: 12px 20px; }
+.ds-schedule-time { display: flex; align-items: end; gap: 8px; }
+.ds-schedule-time input { min-width: 120px; }
+.ds-schedule-times > button { justify-self: start; }
+/* Persona settings keep the native Harness conversation in a bounded column. */
+.ds-persona-layout{display:grid;grid-template-columns:minmax(0,1fr);gap:20px;align-items:start}
+.ds-persona-layout.with-chat{grid-template-columns:minmax(0,1fr) minmax(340px,430px)}
+.ds-persona-main{min-width:0;display:grid;gap:18px;border:0;padding:0;margin:0}
+.ds-persona-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.ds-persona-heading h2,.ds-persona-heading h3,.ds-persona-heading p{margin:0 0 7px}
+.ds-persona-heading button,.ds-persona-footer button{display:inline-flex;align-items:center;justify-content:center;gap:7px}
+.ds-persona-prompt{min-height:210px;resize:vertical;line-height:1.75}
+.ds-persona-areas{display:flex;gap:6px;overflow-x:auto;border-bottom:1px solid var(--ds-border,#e5e7eb);padding:12px 0;margin:8px 0 14px}
+.ds-persona-areas button{display:grid;gap:4px;white-space:nowrap;text-align:left;background:transparent;border:1px solid transparent;padding:10px 13px}
+.ds-persona-areas button[aria-selected=true]{background:#edf3f2;border-color:#c8dcd6;color:#244d43}
+.ds-persona-areas small,.ds-persona-capabilities h4 small{font-size:11px;font-weight:400;color:#73817b}
+.ds-persona-capabilities{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px;max-height:600px;overflow:auto}
+.ds-persona-capabilities h4{position:sticky;top:0;background:var(--ds-surface,#fff);margin:0;padding:8px 0 12px;z-index:1}
+.ds-persona-capability,.ds-persona-tool{display:flex;align-items:flex-start;gap:7px;padding:11px 2px;border-bottom:1px solid #eef0ef}
+.ds-persona-capability label,.ds-persona-tool{display:flex;gap:9px;min-width:0;flex:1;cursor:pointer}
+.ds-persona-capability label span,.ds-persona-tool span{min-width:0;flex:1}
+.ds-persona-capability strong,.ds-persona-tool strong{display:block;font-size:12px;font-weight:550;overflow-wrap:anywhere}
+.ds-persona-capability small,.ds-persona-tool small{display:block;color:#78817e;font-size:11px;line-height:1.65;margin-top:4px;overflow-wrap:anywhere}
+.ds-persona-capability input,.ds-persona-tool input{width:15px;height:15px;flex-shrink:0;margin-top:2px;accent-color:#3d6b5b}
+.ds-persona-capability button{padding:3px;background:transparent;border:0;flex-shrink:0}
+.ds-persona-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid #e8ecea;padding-top:14px;margin-top:14px}
+.ds-persona-footer small{color:#78817e;font-size:12px}
+.ds-persona-create{padding:18px;background:#f5f8f7;border-radius:12px;margin-bottom:18px}
+.ds-skill-location{display:block;color:#83908a;font-size:11px;overflow-wrap:anywhere}
+.ds-skill-browser{display:grid;grid-template-columns:200px minmax(0,1fr);gap:18px;margin-top:18px}
+.ds-skill-browser nav{border-right:1px solid #e8ecea;padding-right:12px;overflow:auto}
+.ds-skill-browser nav form{display:grid;gap:8px;margin-top:18px;font-size:12px}
+.ds-skill-browser nav label{display:grid;gap:6px}
+.ds-skill-browser nav input{width:100%;min-width:0}
+.ds-skill-tree{list-style:none;margin:0;padding:0}
+.ds-skill-tree .ds-skill-tree{padding-left:12px}
+.ds-skill-tree button,.ds-skill-tree summary{width:100%;display:flex;align-items:center;gap:7px;border:0;background:transparent;text-align:left;padding:8px 5px;font-size:12px;cursor:pointer;min-width:0}
+.ds-skill-tree button span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ds-skill-tree button[aria-current=true]{background:#edf3f2;color:#275f4d;border-radius:6px}
+.ds-skill-tree svg{flex-shrink:0}.ds-skill-tree small{font-size:10px}
+.ds-skill-content{min-width:0}
+.ds-skill-content textarea{display:block;width:100%;min-height:480px;resize:vertical;font:12px/1.8 ui-monospace,SFMono-Regular,Consolas,monospace;tab-size:2;padding:14px;margin-top:10px;background:#fafbf9;border:1px solid #e3e8e4;border-radius:8px}
+.ds-persona-notice,.ds-persona-conflict{padding:12px 14px;background:#edf5ef;color:#395a48;border-radius:9px;font-size:13px}
+.ds-persona-conflict{background:#fff6df;color:#7c621e}
+.ds-persona-chat{position:sticky;top:20px;min-width:0;border:1px solid #e1e7e3;border-radius:14px;background:#fff;padding:14px;height:calc(100dvh - 65px);min-height:540px;display:flex;flex-direction:column;overflow:hidden}
+.ds-persona-chat>.ds-conversation{flex:1;min-height:0}
+.ds-persona-history{display:flex;gap:8px;align-items:end;margin:7px 0 12px}
+.ds-persona-history label{display:grid;gap:5px;min-width:0;flex:1;font-size:12px;color:#78817e}
+.ds-persona-history select{width:100%;font-size:12px;min-width:0}
+@media(max-width:1200px){.ds-persona-layout.with-chat{grid-template-columns:minmax(0,1fr)}.ds-persona-chat{position:fixed;top:15px;right:15px;bottom:15px;width:min(470px,calc(100vw - 30px));height:auto;z-index:35;box-shadow:0 12px 60px #1d342733}}
+@media(max-width:650px){.ds-persona-capabilities{grid-template-columns:minmax(0,1fr);max-height:none;gap:18px}.ds-persona-capabilities>div{max-height:400px;overflow:auto}.ds-skill-browser{grid-template-columns:minmax(0,1fr)}.ds-skill-browser nav{border-right:0;border-bottom:1px solid #e8ecea;padding-bottom:12px;max-height:260px}.ds-persona-footer{align-items:stretch;flex-direction:column}.ds-persona-prompt{min-height:270px}.ds-skill-content textarea{min-height:400px}.ds-persona-chat{top:8px;right:8px;bottom:8px;width:calc(100vw - 16px)}}
+
+/* Skills occupy the native modal top layer: files / editor / assistant. */
+.ds-skill-modal{position:fixed;inset:0;width:100vw;height:100dvh;max-width:none;max-height:none;margin:0;padding:0;border:0;border-radius:0;background:#fff;color:#202738;overflow:hidden;font:14px/1.65 system-ui,-apple-system,"Segoe UI",sans-serif}
+.ds-skill-modal[open]{display:flex;flex-direction:column}.ds-skill-modal::backdrop{background:#17233655}
+.ds-skill-modal-header{flex-shrink:0;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:15px 24px;border-bottom:1px solid #e6e9ef;background:#fff}
+.ds-skill-modal-header h2{margin:0;font-size:18px;font-weight:600;overflow-wrap:anywhere}.ds-skill-modal-header small{font-size:11px;color:#78817e}
+.ds-skill-modal-body{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) clamp(340px,30vw,460px);overflow:hidden}
+.ds-skill-modal-main{display:flex;flex-direction:column;min-width:0;min-height:0;border:0;margin:0;padding:0;overflow:hidden}
+.ds-skill-modal-main>p{margin:10px 18px;flex-shrink:0}.ds-skill-modal .ds-persona-editor{flex:1;min-height:0;display:flex;flex-direction:column;border:0;margin:0;padding:0;border-radius:0;background:#fff}
+.ds-skill-modal .ds-persona-editor>.ds-persona-heading{display:none}
+.ds-skill-modal .ds-skill-browser{flex:1;min-height:0;display:grid;grid-template-columns:220px minmax(0,1fr);gap:0;margin:0;overflow:hidden}
+.ds-skill-modal .ds-skill-browser>nav{min-height:0;max-height:none;background:#f8faf9;border-right:1px solid #e6e9ef;padding:20px 14px;overflow:auto}
+.ds-skill-modal .ds-skill-content{min-height:0;display:flex;flex-direction:column;padding:20px 24px;overflow:auto}
+.ds-skill-modal .ds-skill-content>textarea{flex:1;min-height:180px;resize:none;font-size:13px;line-height:1.85;background:#fcfdfc}
+.ds-skill-modal .ds-persona-footer{flex-shrink:0;margin-top:12px}.ds-skill-modal .ds-persona-footer small{max-width:440px}
+.ds-skill-modal .ds-persona-chat{position:static;width:auto;height:auto;min-height:0;border:0;border-left:1px solid #e6e9ef;border-radius:0;box-shadow:none;padding:18px 14px;overflow:hidden;background:#fff}
+.ds-skill-modal .ds-persona-chat>.ds-muted{font-size:12px;margin:0 0 12px}.ds-skill-modal .ds-persona-chat>.ds-conversation{flex:1;min-height:0}
+.ds-skill-chat-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px 14px;color:#78817e;gap:12px}.ds-skill-chat-empty h3,.ds-skill-chat-empty p{margin:0}.ds-skill-chat-empty h3{font-size:16px;color:#394a41}.ds-skill-chat-empty p{font-size:12px;max-width:270px}
+.ds-skill-modal .ds-persona-create{display:flex;flex:1;min-height:0;flex-direction:column;max-width:none;padding:0;margin:0;background:transparent;border-radius:0}.ds-skill-modal .ds-persona-create h4{margin:0;font-size:16px}.ds-skill-modal .ds-persona-create>label:last-of-type{display:flex;flex:1;min-height:180px;flex-direction:column}.ds-skill-modal .ds-persona-create textarea{flex:1;min-height:180px;resize:none;font:13px/1.85 ui-monospace,Consolas,monospace}.ds-skill-modal .ds-persona-create>button{align-self:flex-end}
+.ds-skill-new-entry{display:flex;align-items:center;gap:8px;padding:12px 5px;font-size:13px;color:#275f4d}.ds-skill-create-browser nav>.ds-muted{font-size:12px}
+.ds-skill-mobile-tabs{display:none}
+.ds-source-editor{position:fixed;inset:0 0 0 auto;width:min(540px,100vw);height:100dvh;max-width:100vw;max-height:none;margin:0;border:0;border-left:1px solid #e6e9ef;padding:24px;background:#fff;color:#202738;overflow:auto;box-shadow:-16px 0 70px #17233616;font:14px/1.65 system-ui,sans-serif}.ds-source-editor::backdrop{background:#17233645}.ds-source-editor h2{margin:4px 0}.ds-source-editor fieldset{display:grid;gap:18px;margin:0;padding:0;border:0;min-width:0}.ds-source-editor label{display:grid;gap:6px}.ds-source-editor .ds-actions{justify-content:flex-end;margin-top:24px}.ds-source-editor input,.ds-source-editor select{width:100%}
+@media(max-width:1000px) and (min-width:761px){.ds-skill-modal-body{grid-template-columns:minmax(0,1fr) 320px}.ds-skill-modal .ds-skill-browser{grid-template-columns:175px minmax(0,1fr)}.ds-skill-modal .ds-skill-content{padding:16px}.ds-skill-modal .ds-persona-footer{flex-direction:column;align-items:stretch}}
+@media(max-width:760px){.ds-skill-modal-header{padding:12px 16px;gap:8px}.ds-skill-modal-header h2{font-size:16px}.ds-skill-modal-header .ds-actions>button:first-child:not(:last-child){display:none}.ds-skill-mobile-tabs{display:flex;flex-shrink:0;gap:6px;padding:8px 14px;border-bottom:1px solid #e6e9ef}.ds-skill-mobile-tabs button{flex:1}.ds-skill-mobile-tabs button[aria-pressed=true]{background:#edf3f2;color:#275f4d}.ds-skill-modal-body{display:flex;flex-direction:column}.ds-skill-modal-main{flex:1}.ds-skill-modal .ds-skill-browser{display:flex;flex-direction:column}.ds-skill-modal .ds-skill-browser>nav{flex:1;border:0}.ds-skill-modal .ds-skill-content{flex:1;padding:16px}.ds-skill-modal .ds-persona-chat{flex:1;border:0}.ds-skill-modal-body[data-pane=content] .ds-skill-browser>nav,.ds-skill-modal-body[data-pane=content]>.ds-persona-chat,.ds-skill-modal-body[data-pane=files] .ds-skill-content,.ds-skill-modal-body[data-pane=files]>.ds-persona-chat,.ds-skill-modal-body[data-pane=assistant]>.ds-skill-modal-main{display:none}.ds-skill-modal-body[data-pane=files] .ds-persona-editor>.ds-persona-heading{display:none}.ds-skill-modal .ds-persona-footer{flex-direction:column;align-items:stretch}}
+.ds-source-toggle{margin-top:12px}.ds-source-toggle>small{display:block;margin-top:6px}
+.ds-document-count{margin:8px 0;color:#667085;font-size:14px}.ds-document-count strong{color:#243d37;font-size:20px;font-variant-numeric:tabular-nums}.ds-numbered-pagination{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-top:24px;padding-top:18px;border-top:1px solid #e8eceb}.ds-pagination-summary{font-size:13px;color:#667085;font-variant-numeric:tabular-nums}.ds-pagination-pages{display:flex;align-items:center;gap:4px;flex-wrap:wrap}.ds-pagination-item{display:inline-flex;align-items:center;gap:4px}.ds-shell .ds-pagination-pages button{min-width:34px;min-height:36px;padding:6px 10px;border:1px solid transparent;border-radius:8px;background:transparent;font-variant-numeric:tabular-nums}.ds-shell .ds-pagination-pages button:hover:not(:disabled){background:#f0f5f3}.ds-shell .ds-pagination-pages button[aria-current=page]{background:#e8f1ed;border-color:#d1e3d9;color:#235b46;font-weight:600}.ds-shell .ds-pagination-pages button:focus-visible{outline:2px solid #4f806d;outline-offset:2px}.ds-shell .ds-pagination-pages button:disabled{opacity:.45;cursor:default}.ds-pagination-ellipsis{display:inline-block;width:24px;text-align:center;color:#98a2b3}@media(max-width:600px){.ds-numbered-pagination{align-items:flex-start;flex-direction:column;gap:10px}.ds-pagination-pages{gap:2px}.ds-pagination-item{gap:2px}.ds-shell .ds-pagination-pages button{min-width:32px;padding:6px 8px}.ds-pagination-ellipsis{width:18px}}
+.ds-collection-panel{margin:20px 0}.ds-collection-panel .ds-heading{flex-wrap:wrap;gap:12px}.ds-collection-panel h3{margin:0}.ds-collection-settings{padding:18px 0;border-top:1px solid #e6e9ef;margin-top:16px;display:grid;gap:16px}.ds-collection-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px}.ds-collection-fields label{display:grid;gap:5px}.ds-collection-fields input,.ds-collection-fields select{width:100%}.ds-collection-feed-list{display:grid;gap:10px;max-height:320px;overflow:auto;margin:14px 0}.ds-collection-feed-list>div{display:flex;justify-content:space-between;gap:12px;align-items:center}.ds-collection-feed-list>div>input{width:70px}.ds-collection-feed-list small{color:#7a8393}.ds-collection-progress{margin-top:16px;border-top:1px solid #e6e9ef;padding-top:12px}.ds-collection-progress progress{width:100%;height:6px;accent-color:#407764}.ds-collection-source-progress{max-height:350px;overflow:auto}.ds-collection-source-progress details{border-bottom:1px solid #edf0f2;padding:10px 0;font-size:13px}.ds-collection-source-progress summary{cursor:pointer}.ds-collection-source-progress summary span{margin-left:12px;color:#7a8393}.ds-collection-source-progress p{overflow-wrap:anywhere}.ds-collection-panel input[type=checkbox]{margin-right:7px}
+
+.ds-project-status{max-width:340px;white-space:normal}.ds-creation-starters{padding:8px 16px 12px}.ds-creation-starters>small{display:block;color:#7a8393;font-size:12px;margin-bottom:9px}.ds-creation-starters>div{display:flex;flex-wrap:wrap;gap:7px}.ds-creation-starters button{border:1px solid #e5e9ee;border-radius:14px;background:#f7f9fa;color:#52616b;padding:6px 10px;font-size:12px;cursor:pointer}.ds-creation-starters button:hover{background:#edf4f0;border-color:#bed3c8;color:#35604d}.ds-creation-starters button:focus-visible{outline:2px solid #407764;outline-offset:2px}
+.ds-topics-layout{display:grid;grid-template-columns:minmax(0,1fr);min-height:100dvh}.ds-topics-layout.ds-topics-history-open{grid-template-columns:minmax(0,1fr) 250px}.ds-topics-layout.ds-topics-chat-open{grid-template-columns:minmax(0,1fr) minmax(320px,400px)}.ds-topics-layout.ds-topics-history-open.ds-topics-chat-open{grid-template-columns:minmax(280px,1fr) 240px minmax(320px,400px)}.ds-topics-layout>.ds-page{min-width:0;padding:28px 22px}.ds-topics-layout>.ds-chat-panel{position:sticky;top:0;height:100dvh}.ds-topic-chat-close{position:absolute;z-index:4;right:56px;top:18px}.ds-research-history{position:sticky;top:0;height:100dvh;overflow:auto;border-right:1px solid #e6e9ef;padding:22px 14px;background:#f8fafb;display:flex;flex-direction:column;gap:12px;min-width:0}.ds-research-history>header{display:flex;align-items:center;justify-content:space-between;gap:8px}.ds-research-history>header button{border:0;padding:5px}.ds-history-search{display:flex;gap:5px;align-items:center}.ds-history-search input{width:100%;font-size:12px}.ds-history-search button{padding:5px}.ds-history-rows{display:grid;gap:7px}.ds-history-rows>button{display:block!important;text-align:left;padding:12px!important;min-width:0}.ds-history-rows strong{font-size:13px;font-weight:550;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}.ds-history-rows small{display:block;font-size:10px;color:#7a8393;margin-top:8px}.ds-history-rows span{display:block;font-size:11px;color:#687a70;margin-top:5px}.ds-history-rows>button[aria-current=page],.ds-history-all[aria-current=page]{border-color:#a7c9b8!important;background:#edf5ef!important;color:#315d48!important}.ds-history-all{font-size:12px}.ds-research-history .ds-numbered-pagination{margin-top:auto;font-size:11px;flex-wrap:wrap}
+@media(max-width:1049px){.ds-topics-layout.ds-topics-history-open.ds-topics-chat-open{grid-template-columns:minmax(0,1fr) 360px}.ds-topics-layout.ds-topics-chat-open>.ds-research-history{position:fixed;left:auto;right:360px;top:0;bottom:0;width:270px;z-index:25;box-shadow:-12px 0 32px #1b283322}}@media(max-width:767px){.ds-topics-layout,.ds-topics-layout.ds-topics-history-open,.ds-topics-layout.ds-topics-chat-open,.ds-topics-layout.ds-topics-history-open.ds-topics-chat-open{display:block}.ds-topics-layout>.ds-research-history,.ds-topics-layout.ds-topics-chat-open>.ds-research-history{position:fixed;left:0;right:auto;top:0;height:calc(100dvh - 60px);width:min(85vw,300px);z-index:25;box-shadow:12px 0 32px #1b283322}.ds-topics-layout>.ds-chat-panel{position:fixed;inset:0 0 60px;height:auto;z-index:16}.ds-topics-layout .ds-page .ds-heading{flex-wrap:wrap}}
+
+.ds-topic-history-toggle{position:absolute;z-index:4;right:94px;top:18px}
+
+.ds-topic-heading-actions{align-items:center}.ds-topic-heading-actions>.ds-link-button{margin-top:0;font:inherit;font-size:13px;font-weight:500;line-height:20px;min-height:36px;padding:7px 12px;border:1px solid var(--ds-border);border-radius:9px;background:white;color:inherit;display:inline-flex;align-items:center;gap:6px;text-decoration:none}.ds-topic-heading-actions>.ds-link-button:hover{background:#f5f7fa}
+.ds-session-toolbar{display:flex;gap:6px;padding:8px 14px;flex-wrap:wrap;border-bottom:1px solid var(--ds-border,#e9e9ee);align-items:center}
+.ds-session-toolbar select{flex:1;min-width:120px;max-width:100%;border:0;border-radius:8px;background:#f5f5f7;padding:7px;color:#575761;font-size:12px}
+.ds-session-toolbar button{border:0;background:transparent;border-radius:7px;padding:6px 8px;color:#66636e;font-size:12px;cursor:pointer}
+.ds-session-toolbar button:hover{background:#f1eef8;color:#574078}.ds-session-toolbar button:disabled{opacity:.45;cursor:default}
+.ds-execution-usage{display:block;padding:4px 15px 7px;color:#88838f;font-size:11px}
+.ds-collection-panel .ds-collection-toggle{width:100%;display:flex;align-items:center;gap:12px;border:0;background:transparent;padding:0;text-align:left;color:inherit;font:inherit;cursor:pointer;box-shadow:none;min-height:32px}
+.ds-collection-toggle small{margin-left:auto;font-size:12px;font-weight:400;color:#7a8393}
+.ds-collection-toggle svg{flex:none;transition:transform .15s ease}
+.ds-collection-toggle[aria-expanded=true] svg{transform:rotate(180deg)}
+.ds-collection-toggle:focus-visible{outline:2px solid #407764;outline-offset:5px;border-radius:4px}

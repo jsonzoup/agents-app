@@ -1,0 +1,8 @@
+{
+ "name":"@draft-studio/editorial-v2","version":"3.0.0","private":true,"type":"module",
+ "description":"Evidence-based research and creation workflow for Draft Studio",
+ "exports":{".":"./index.js","./locale/*.json":"./locale/*.json","./icon":"./icon.svg"},
+ "files":["index.js","cordis.patch.yml","locale","icon.svg","skills","README.md","LICENSE","SHA256SUMS.json"],
+ "dsh":{"bundle":{"patch":"./cordis.patch.yml"}},
+ "peerDependencies":{"@deepseek-ai/dsh-skill":"0.2.1-rc.5","@deepseek-ai/dsh-system-prompt":"0.2.1-rc.5","@deepseek-ai/cordis":"~4.0.5"}
+}

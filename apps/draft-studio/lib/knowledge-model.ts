@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import type { Direction, Workspace } from "./types";
-import { visualEntityProjection } from "./visual-entities";
 
 export const knowledgeCategories = [
   "商业与资本",
@@ -86,8 +85,10 @@ export function canonicalEntityType(raw: string): string {
   if (/论文|paper|preprint/.test(type)) return "论文";
   if (/基准|benchmark/.test(type)) return "基准";
   if (/数据集|dataset/.test(type)) return "数据集";
+  if (/开源|opensource|open-source|repository|^repo$/.test(type)) return "开源项目";
+  if (/术语|概念|^term$|aiterm|concept/.test(type)) return "技术";
   if (/模型|model/.test(type)) return "模型";
-  if (/产品|平台|工具|应用|软件|product|platform|app/.test(type))
+  if (/产品|平台|工具|应用|软件|product|software|platform|app/.test(type))
     return "产品";
   if (/技术|方法|算法|架构|协议|框架|method|framework|algorithm/.test(type))
     return "技术";
@@ -221,6 +222,7 @@ export function buildKnowledgeProjection(
     oldEntityToKey.set(entity.id, key);
     const prior = entityByKey.get(key);
     if (prior) {
+      prior.aliases = [...new Set([...prior.aliases, ...(entity.aliases ?? [])])];
       prior.sourceIds = [
         ...new Set([
           ...prior.sourceIds,
@@ -248,31 +250,11 @@ export function buildKnowledgeProjection(
             entity.sourceIds.filter((sourceId) => sourceIds.has(sourceId)),
           ),
         ],
-        aliases: [],
+        aliases: entity.aliases ?? [],
       });
     }
   }
-  // Keep the directory in the graph as source-less reference entities. They are
-  // visual affordances, never evidence, so no source or relation is fabricated.
-  for (const entity of visualEntityProjection()) {
-    const name = entity.name.trim();
-    const normalizedName = canonicalEntityName(name);
-    const type = canonicalEntityType(entity.type);
-    const key = `${type}:${normalizedName}`;
-    const prior = entityByKey.get(key);
-    if (prior) {
-      prior.aliases = [...new Set([...prior.aliases, ...entity.aliases])];
-      continue;
-    }
-    entityByKey.set(key, {
-      name,
-      normalizedName,
-      type,
-      summary: entity.summary.slice(0, 2400),
-      sourceIds: [],
-      aliases: entity.aliases,
-    });
-  }
+  // Visual hints belong to image generation, never to the knowledge graph.
 
   const relationByKey = new Map<
     string,

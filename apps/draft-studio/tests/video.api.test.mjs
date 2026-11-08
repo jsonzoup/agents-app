@@ -40,6 +40,7 @@ mock.module('../server/video',()=>({...renderer, renderDraftVideo:async(draft,me
 }}));
 const {app}=await import('../server/app');
 const {readWorkspace,updateWorkspace}=await import('../lib/store');
+const {artifactPath}=await import('../lib/artifact-storage');
 const base='http://127.0.0.1:8794';
 const session=await app.request(base+'/api/session',{headers:{host:'127.0.0.1:8794'}});
 const {token}=await session.json();
@@ -69,7 +70,7 @@ test('video channel persists independently, renders asynchronously, blocks mutat
  expect(imageCalls[0].size).toBe('1024x1536');
  expect(imageCalls[0].prompt).toContain('9:16竖屏封面');
  expect(imageCalls[0].prompt).not.toContain('不要画竖版海报');
- const coverMetadata=await sharp(await readFile(path.join(temp,'media',done.wechatCover.fileName))).metadata();
+ const coverMetadata=await sharp(await readFile(await artifactPath(path.join(temp,'media'),done.wechatCover.fileName))).metadata();
  expect([coverMetadata.width,coverMetadata.height]).toEqual([1080,1920]);
  expect(done.video.sourceText).toBe(videoSourceText(done));
  const video=await app.request(base+'/api/videos/'+done.video.fileName,{headers:{host:'127.0.0.1:8794',range:'bytes=100-199'}});

@@ -45,6 +45,8 @@ type KuzuModule = {
 
 type GraphRuntime = {
   connection: KuzuConnection;
+  database: KuzuDatabase;
+  module: KuzuModule;
 };
 
 type GraphMetadata = {
@@ -58,6 +60,11 @@ type GraphMetadata = {
 const require = createRequire(import.meta.url);
 let runtimePromise: Promise<GraphRuntime> | undefined;
 let writeChain: Promise<unknown> = Promise.resolve();
+// The Windows WASM filesystem cannot open drive-letter database paths.
+// Its index is rebuilt from workspace data once per process, without scanning files.
+const memoryIndex = process.platform === "win32";
+let memoryFingerprint: string | undefined;
+let memoryMetadata: GraphMetadata | undefined;
 
 function cypherString(value: string | undefined): string {
   return `'${(value ?? "")
@@ -86,7 +93,7 @@ async function ensureRuntime(): Promise<GraphRuntime> {
   runtimePromise ??= (async () => {
     await mkdir(graphDir, { recursive: true });
     const kuzu = require("kuzu-wasm/nodejs") as KuzuModule;
-    const database = new kuzu.Database(databasePath);
+    const database = new kuzu.Database(memoryIndex ? ":memory:" : databasePath);
     await database.init();
     const connection = new kuzu.Connection(database);
     await connection.init();
@@ -98,10 +105,25 @@ async function ensureRuntime(): Promise<GraphRuntime> {
       "CREATE REL TABLE IF NOT EXISTS RELATES(FROM Entity TO Entity, predicate STRING, explanation STRING)",
       "CREATE REL TABLE IF NOT EXISTS COVERS(FROM Source TO Topic)",
     ])
-      await connection.query(statement);
-    return { connection };
+      await (await connection.query(statement)).close();
+    return { connection, database, module: kuzu };
   })();
   return runtimePromise;
+}
+
+/** The Node WASM module owns a worker thread. Releasing only the application
+ * Context leaves that thread alive after a successful research run. */
+export function closeKnowledgeGraph() {
+  return graphOperation(async () => {
+    const pending = runtimePromise; if (!pending) return;
+    await writeChain;
+    const runtime = await pending;
+    try { await runtime.connection.close(); }
+    finally {
+      try { await runtime.database.close(); }
+      finally { await runtime.module.close(); runtimePromise = undefined; memoryFingerprint = undefined; memoryMetadata = undefined; }
+    }
+  });
 }
 
 function fingerprint(projection: KnowledgeProjection): string {
@@ -119,6 +141,7 @@ async function readMetadata(): Promise<GraphMetadata | undefined> {
 }
 
 async function databaseExists(): Promise<boolean> {
+  if (memoryIndex) return memoryFingerprint !== undefined;
   try {
     await access(databasePath);
     return true;
@@ -230,19 +253,20 @@ async function rebuildGraph(
         .sort((left, right) => right.count - left.count),
     },
   };
-  await writeFile(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, {
-    mode: 0o600,
-  });
+  if (memoryIndex) memoryFingerprint = hash;
+  else await writeFile(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, {
+      mode: 0o600,
+    });
   return metadata;
 }
 
-export async function syncKnowledgeGraph(
+async function syncKnowledgeGraphUnlocked(
   workspace: Workspace,
   options: { force?: boolean } = {},
 ): Promise<GraphMetadata> {
   const projection = buildKnowledgeProjection(workspace);
   const hash = fingerprint(projection);
-  const cached = await readMetadata();
+  const cached = memoryIndex ? memoryMetadata : await readMetadata();
   if (
     !options.force &&
     cached?.schemaVersion === GRAPH_SCHEMA_VERSION &&
@@ -251,7 +275,7 @@ export async function syncKnowledgeGraph(
   )
     return cached;
   const task = writeChain.then(async () => {
-    const latest = await readMetadata();
+    const latest = memoryIndex ? memoryMetadata : await readMetadata();
     if (
       !options.force &&
       latest?.schemaVersion === GRAPH_SCHEMA_VERSION &&
@@ -260,7 +284,9 @@ export async function syncKnowledgeGraph(
     )
       return latest;
     const { connection } = await ensureRuntime();
-    return rebuildGraph(connection, projection, hash);
+    const metadata = await rebuildGraph(connection, projection, hash);
+    if (memoryIndex) memoryMetadata = metadata;
+    return metadata;
   });
   writeChain = task.catch(() => undefined);
   return task;
@@ -313,11 +339,11 @@ async function relationsForEntities(
   }));
 }
 
-export async function queryKnowledgeGraph(
+async function queryKnowledgeGraphUnlocked(
   workspace: Workspace,
   query = "",
 ): Promise<KnowledgeGraphResult> {
-  const metadata = await syncKnowledgeGraph(workspace);
+  const metadata = await syncKnowledgeGraphUnlocked(workspace);
   const { connection } = await ensureRuntime();
   const trimmed = query.trim().slice(0, 120);
   const filter = trimmed
@@ -369,12 +395,12 @@ export async function queryKnowledgeGraph(
   };
 }
 
-export async function buildKnowledgeContext(
+async function buildKnowledgeContextUnlocked(
   workspace: Workspace,
   topicTitle: string,
   sources: Source[],
 ): Promise<string> {
-  await syncKnowledgeGraph(workspace);
+  await syncKnowledgeGraphUnlocked(workspace);
   const { connection } = await ensureRuntime();
   const sourceIds = sources.map((source) => source.id);
   if (!sourceIds.length) return "";
@@ -407,4 +433,20 @@ export async function buildKnowledgeContext(
     "使用原则：跨多份资料重复出现的实体可作为主线索；单来源关系只能作为待核实假设。不得把图谱中的相关关系改写成因果。",
   );
   return lines.join("\n").slice(0, 7000);
+}
+
+// Keep a complete synchronize-and-query operation together. A different
+// workspace projection must not replace the graph between these two steps.
+let graphOperations: Promise<unknown> = Promise.resolve();
+function graphOperation<T>(operation: () => Promise<T>): Promise<T> {
+  const next = graphOperations.then(operation); graphOperations = next.catch(() => undefined); return next;
+}
+export function syncKnowledgeGraph(workspace: Workspace, options: { force?: boolean } = {}) {
+  return graphOperation(() => syncKnowledgeGraphUnlocked(workspace, options));
+}
+export function queryKnowledgeGraph(workspace: Workspace, query = "") {
+  return graphOperation(() => queryKnowledgeGraphUnlocked(workspace, query));
+}
+export function buildKnowledgeContext(workspace: Workspace, topicTitle: string, sources: Source[]) {
+  return graphOperation(() => buildKnowledgeContextUnlocked(workspace, topicTitle, sources));
 }

@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/ffmpeg -threads 2 -filter_threads 2 -filter_complex_threads 2 "$@" -threads 2 -preset veryfast

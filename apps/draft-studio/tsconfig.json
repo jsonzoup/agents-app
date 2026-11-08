@@ -26,9 +26,6 @@
     "paths": {
       "@/*": [
         "./*"
-      ],
-      "@deepseek-ai/dsh-client-ui-primitives/*": [
-        "../adapters/dsh-ui/src/*"
       ]
     }
   },
@@ -39,6 +36,7 @@
     ".next-auto-check/types/**/*.ts",
     ".next-copilot-check-2/types/**/*.ts",
     ".next-copilot-check/types/**/*.ts",
+    ".next-dsh-ring/types/**/*.ts",
     ".next-fix/types/**/*.ts",
     ".next/types/**/*.ts",
     "next-env.d.ts"

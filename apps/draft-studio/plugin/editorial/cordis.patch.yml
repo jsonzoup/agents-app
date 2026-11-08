@@ -1,0 +1,4 @@
+- insert:
+    - id: draft-studio-editorial-v2
+      name: '@draft-studio/editorial-v2'
+      config: {}
