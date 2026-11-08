@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
-import { canonicalUrl } from "./domain";
+import { canonicalUrl, digest, validateEvidence, type EvidenceRef } from "./domain";
 import { privateAddress, sourceForUrl, discoveredArticleUrl, discoverFeed, sourceCatalog, saveDiscoveredCandidates, discoveryPageReason, type SourceFeed } from "./sources";
 import { StudioRepository, StudioError, type RecordEntry } from "./repository";
 import type { JobContext } from "./jobs";
@@ -16,6 +16,27 @@ export function addSource(repo: StudioRepository, raw: unknown) {
   const input = addSourceSchema.parse(raw);
   if (repo.list("source_feed", { equals: { url: input.url } }).total) throw new StudioError("SOURCE_EXISTS", "这个栏目已经添加。", 409);
   return repo.put<SourceFeed>("source_feed", `custom-${randomUUID()}`, { ...input, status: "pending", enabled: false, catalogVersion: "custom-v1", researchRef: "用户明确添加" }, 0);
+}
+/** A reviewed reading can nominate a precise publisher or column, never enable it. */
+export function nominateSource(repo: StudioRepository, raw: { title: string; url: string; evidence: EvidenceRef; reason: string }, conversationId: string) {
+  const input = addSourceSchema.parse({ title: raw.title, url: raw.url, type: "web" });
+  const ref = validateEvidence(repo, raw.evidence);
+  if (repo.isDeleted("document", ref.documentId)) throw new StudioError("INVALID_EVIDENCE", "来源原文已删除。", 422);
+  const document = repo.get<{ url: string }>("document_version", `${ref.documentId}:${ref.documentVersion}`);
+  const reading = [...repo.scan<{ conversationId: string; documentId: string; version: number }>("research_read", { conversationId })].some(row => row.data.documentId === ref.documentId && row.data.version === ref.documentVersion);
+  if (!document || !reading) throw new StudioError("SOURCE_EVIDENCE_SCOPE", "请先在当前工作中实际阅读并归档该原文。", 422);
+  const source = new URL(input.url), article = new URL(document.data.url);
+  const prefix = source.pathname.endsWith("/") ? source.pathname : source.pathname + "/";
+  if (source.origin !== article.origin || !(article.pathname === source.pathname || article.pathname.startsWith(prefix))) throw new StudioError("SOURCE_EVIDENCE_SCOPE", "候选地址须与已读原文同源，且包含该原文路径；不要猜测栏目。", 422);
+  return repo.transaction(() => {
+    const id = `custom-${digest(input.url).slice(0, 32)}`;
+    const old = repo.get<SourceFeed>("source_feed", id) ?? repo.list<SourceFeed>("source_feed", { equals: { url: input.url }, limit: 1 }).items[0];
+    if (old) return { feed: old, created: false };
+    if (repo.isDeleted("source_feed", id)) throw new StudioError("SOURCE_DELETED", "此候选已被移除，不自动重新添加。", 409);
+    const feed = repo.put<SourceFeed>("source_feed", id, { ...input, status: "pending", enabled: false, catalogVersion: "research-candidate-v1", researchRef: `调研发现：${raw.reason}`,
+      discoveryEvidence: ref, discoveryConversationId: conversationId } as SourceFeed, 0);
+    return { feed, created: true };
+  });
 }
 export function sourceEnablement(repo: StudioRepository, id: string, feed: SourceFeed) {
   const policy = sourcePolicy(id);

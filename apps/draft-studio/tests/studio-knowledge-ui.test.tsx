@@ -101,7 +101,7 @@ test("knowledge separates four views, cards open right document dialog, Escape c
     const dialog = view.getByRole("dialog"); expect(dialog.className).toContain("ds-document-drawer");
     fireEvent(dialog, new dom.window.Event("cancel", { bubbles: true, cancelable: true }));
     await waitFor(() => expect(view.queryByRole("dialog")).toBeNull()); expect(document.activeElement).toBe(card);
-    fireEvent.click(view.getByRole("button", { name: "知识关系" }));
+    fireEvent.click(view.getByRole("button", { name: "知识词条" }));
     await waitFor(() => expect(view.getByText(/暂无已登记的知识条目/)).toBeDefined()); expect(location.search).toBe("?view=wiki");
     fireEvent.click(view.getByRole("button", { name: "检索探索" }));
     await waitFor(() => expect(view.getByText("沿着问题检索与探索")).toBeDefined());
@@ -129,10 +129,14 @@ test("wiki displays researched company summary separately from missing knowledge
   (globalThis as any).fetch = async () => Response.json({ ...emptyGraph, entities: [{ id: "deepseek", name: "DeepSeek", type: "公司", summary: "DeepSeek 开发开放模型，模型卡说明评测条件与使用限制。", sources: [], sourceCount: 0, degree: 0 }], relations: [] });
   const view = render(<Workspace/>);
   try {
-    await waitFor(() => expect(view.getByText("DeepSeek 开发开放模型，模型卡说明评测条件与使用限制。")).toBeDefined());
+    await waitFor(() => expect(view.getByRole("button", { name: /DeepSeek/ })).toBeDefined());
+    fireEvent.click(view.getByRole("button", { name: /DeepSeek/ }));
+    expect(view.getByText("DeepSeek 开发开放模型，模型卡说明评测条件与使用限制。")).toBeDefined();
     expect(view.queryByText(/内置视觉实体目录|蓝色、鲸鱼/)).toBeNull();
     expect(view.getByRole("button", { name: "让小墨研究补全" })).toBeDefined();
     fireEvent.click(view.getByLabelText("查看历史知识图谱"));
-    await waitFor(() => expect((view.getByRole("button", { name: "让小墨研究补全" }) as HTMLButtonElement).disabled).toBe(true));
+    await waitFor(() => expect(view.getByRole("button", { name: /DeepSeek/ })).toBeDefined());
+    fireEvent.click(view.getByRole("button", { name: /DeepSeek/ }));
+    expect((view.getByRole("button", { name: "让小墨研究补全" }) as HTMLButtonElement).disabled).toBe(true);
   } finally { cleanup(); globalThis.fetch = oldFetch; history.replaceState(null, "", "/knowledge"); }
 });

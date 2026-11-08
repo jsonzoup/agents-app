@@ -763,12 +763,6 @@ export default function KnowledgeGraphExplorer({
                   const dimmed =
                     (selected && !isSelected && !isNeighbor) ||
                     (activeType && node.type !== activeType);
-                  const showLabel =
-                    layoutMode === "network" ||
-                    isSelected ||
-                    matchesQuery ||
-                    hoveredId === node.id ||
-                    node.sourceCount >= 8;
                   return (
                     <g
                       key={node.id}
@@ -820,34 +814,23 @@ export default function KnowledgeGraphExplorer({
                         r={node.radius}
                         fill={node.color}
                       />
+                      <rect
+                        className="knowledge-node-label-bg"
+                        x={-node.labelWidth / 2}
+                        y="-12"
+                        width={node.labelWidth}
+                        height="24"
+                        rx="12"
+                      />
                       <text
-                        className="knowledge-node-type"
+                        className="knowledge-node-name"
                         y="4"
                         textAnchor="middle"
                       >
-                        {node.type.slice(0, 1)}
+                        {Array.from(node.name).length > 16
+                          ? `${Array.from(node.name).slice(0, 15).join("")}…`
+                          : node.name}
                       </text>
-                      {showLabel && (
-                        <>
-                          <rect
-                            className="knowledge-node-label-bg"
-                            x={-node.labelWidth / 2}
-                            y={node.radius + 8}
-                            width={node.labelWidth}
-                            height="24"
-                            rx="12"
-                          />
-                          <text
-                            className="knowledge-node-name"
-                            y={node.radius + 24}
-                            textAnchor="middle"
-                          >
-                            {node.name.length > 16
-                              ? `${node.name.slice(0, 15)}…`
-                              : node.name}
-                          </text>
-                        </>
-                      )}
                       {isSelected && (
                         <circle
                           className="knowledge-node-focus"

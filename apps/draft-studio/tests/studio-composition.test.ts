@@ -14,7 +14,7 @@ test("completion checks every selected format including real illustrations and b
   const illustrated = { richArticle: [{ afterParagraph: 1, assetId: "inline", caption: "解释" }] };
   expect(missingCompositionOutputs(["rich_article"], content, illustrated)).toEqual(["图文"]);
   expect(missingCompositionOutputs(["rich_article"], content, { ...illustrated, coverLandscape: "cover" })).toEqual([]);
-  expect(generationInstructions({ channels: ["article"], outputs: ["rich_article"], instruction: "" })).toContain("同时复用或生成1536x1024横版封面");
+  expect(generationInstructions({ channels: ["article"], outputs: ["rich_article"], instruction: "" })).toContain("检查现有横版封面实际像素比例");
 });
 
 test("unified formats reuse evidence and one session; layout validates scope, versions, direction, order and text changes", async () => {

@@ -328,9 +328,13 @@ export class StudioRepository {
         EXISTS (SELECT 1 FROM studio_records i WHERE i.kind='intent' AND i.status IN ('queued','dispatching') AND json_extract(i.data,'$.conversation.id')=c.id)
         OR (SELECT json_extract(e.data,'$.waitingForUser') FROM studio_events e WHERE e.conversation_id=c.id AND e.kind='harness.status' ORDER BY e.seq DESC LIMIT 1)=1
         OR (SELECT json_extract(e.data,'$.status') FROM studio_events e WHERE e.conversation_id=c.id AND e.kind='harness.status' ORDER BY e.seq DESC LIMIT 1)='running')
+    ), grouped AS (
+      SELECT owner_type,owner_id,max(updated_at) updated_at,
+        CASE WHEN max(status='running') THEN 'running' WHEN max(status='cancelling') THEN 'cancelling' WHEN max(status='queued') THEN 'queued' ELSE 'waiting' END status
+      FROM active GROUP BY owner_type,owner_id
     )`;
-    const total = Number((this.db.prepare(`${cte} SELECT count(*) n FROM active`).get() as { n: number }).n);
-    const rows = this.db.prepare(`${cte} SELECT * FROM active ORDER BY updated_at DESC,id LIMIT ? OFFSET ?`).all(Math.max(1, Math.min(100, query.limit ?? 30)), Math.max(0, query.offset ?? 0)) as Record<string, string>[];
+    const total = Number((this.db.prepare(`${cte} SELECT count(*) n FROM grouped`).get() as { n: number }).n);
+    const rows = this.db.prepare(`${cte} SELECT owner_type||':'||owner_id id,owner_type,owner_id,status,updated_at FROM grouped ORDER BY updated_at DESC,id LIMIT ? OFFSET ?`).all(Math.max(1, Math.min(100, query.limit ?? 30)), Math.max(0, query.offset ?? 0)) as Record<string, string>[];
     return { total, items: rows.map(row => ({ id: row.id, ownerType: row.owner_type as OwnerType, ownerId: row.owner_id, status: row.status, updatedAt: row.updated_at })) };
   }
   executionStatus(ownerType: OwnerType, ownerId: string): "queued" | "running" | "waiting" | "idle" | "unknown" {

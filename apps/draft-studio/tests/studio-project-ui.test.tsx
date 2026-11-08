@@ -66,7 +66,7 @@ test("regeneration saves manual edits first and submits selected scope to the ex
     await waitFor(() => expect((view.getByLabelText("文章正文") as HTMLTextAreaElement).disabled).toBe(false));
     fireEvent.change(view.getByLabelText("文章正文"), { target: { value: "需要保留的人工编辑" } });
     fireEvent.click(view.getByRole("button", { name: "生成／重新生成" }));
-    const coverBox = view.getByRole("checkbox", {name:"横版封面"});
+    const coverBox = view.getByRole("checkbox", {name:"公众号宽幅封面"});
     for (const box of view.getAllByRole("checkbox") as HTMLInputElement[]) if (box.checked !== (box === coverBox)) fireEvent.click(box);
     fireEvent.click(view.getByRole("button", { name: "交给小墨生成" }));
     await waitFor(() => expect(calls).toHaveLength(2));

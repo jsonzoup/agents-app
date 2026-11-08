@@ -70,8 +70,12 @@ test("workbench paginates combined histories and derives tasks from real agent, 
     repo.put("job", "background", { ownerType: "research", ownerId: "2", state: "waiting" }, 0);
     const tasks = repo.runningTasks({ limit: 1 }); expect(tasks.total).toBe(2); expect(tasks.items).toHaveLength(1);
     expect(repo.runningTasks({ offset: 1, limit: 1 }).items[0].id).not.toBe(tasks.items[0].id);
+    repo.put("job", "project-job", { ownerType: "project", ownerId: "1", state: "running" }, 0);
+    const merged = repo.runningTasks(); expect(merged.total).toBe(2);
+    expect(merged.items.find(task => task.ownerId === "1")?.status).toBe("running");
+    repo.put("job", "project-job", { ownerType: "project", ownerId: "1", state: "succeeded" }, 1);
     repo.put("intent", "pending", { conversation: chat, state: "accepted" }, 1);
-    expect(repo.runningTasks().items.map(task => task.id)).toEqual(["job:background"]);
+    expect(repo.runningTasks().items.map(task => task.id)).toEqual(["research:2"]);
   } finally { repo.close(); await rm(home, { recursive: true, force: true }); }
 });
 

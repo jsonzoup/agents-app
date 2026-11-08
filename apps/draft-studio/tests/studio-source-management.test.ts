@@ -2,7 +2,8 @@ import { test, expect } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { addSource, editSource, validateSources, setSourceEnabled, sourceEnablement } from "../lib/studio/source-management";
+import { addSource, nominateSource, editSource, validateSources, setSourceEnabled, sourceEnablement } from "../lib/studio/source-management";
+import { archiveDocument } from "../lib/studio/domain";
 import { sourcePolicyVersion } from "../lib/studio/source-policy";
 import { StudioRepository, StudioError } from "../lib/studio/repository";
 import { StudioSettings } from "../lib/studio/settings";
@@ -188,4 +189,21 @@ test("cancelled discovery never writes late candidates or advances the cursor", 
     expect(repo.list("source_candidate").total).toBe(0);
     expect(repo.get<SourceFeed>("source_feed", source.id)?.revision).toBe(source.revision);
   } finally { repo.close(); await rm(home, { recursive: true, force: true }); }
+});
+
+
+test("research source nominations require a reading and exact evidence, deduplicate, and stay disabled", async () => {
+  const home=await mkdtemp(path.join(tmpdir(),"source-nomination-")),repo=new StudioRepository(path.join(home,"db.sqlite"));
+  try {
+    const doc=archiveDocument(repo,{url:"https://example.org/research/ai-release",title:"AI release",publisher:"Example",text:"The lab published a new AI model and an evaluation report."}).data;
+    const evidence={documentId:doc.documentId,documentVersion:doc.version,paragraphId:doc.paragraphs[0]!.id,quote:"published a new AI model"};
+    const input={title:"Example research",url:"https://example.org/research/",evidence,reason:"持续发布可核实的模型研究原文"};
+    expect(()=>nominateSource(repo,input,"chat-1")).toThrow("实际阅读");
+    repo.put("research_read","read-1",{conversationId:"chat-1",documentId:doc.documentId,version:doc.version},0);
+    expect(()=>nominateSource(repo,{...input,url:"https://other.example/research/"},"chat-1")).toThrow("同源");
+    expect(()=>nominateSource(repo,{...input,evidence:{...evidence,quote:"invented quote"}},"chat-1")).toThrow();
+    const first=nominateSource(repo,input,"chat-1"),second=nominateSource(repo,input,"chat-1");
+    expect(first.created).toBe(true);expect(second.created).toBe(false);expect(first.feed.id).toBe(second.feed.id);
+    expect(first.feed.data.status).toBe("pending");expect(first.feed.data.enabled).toBe(false);expect(sourceEnablement(repo,first.feed.id,first.feed.data).canEnable).toBe(false);
+  } finally {repo.close();await rm(home,{recursive:true,force:true});}
 });

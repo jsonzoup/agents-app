@@ -104,3 +104,21 @@ test('a regenerated video binds despite stale prior media while retaining the ot
   expect(repo.get('asset',oldMovie.id)?.data.stale).toBe(true);expect(repo.list('intent').total).toBe(0);
  }finally{await service.close();repo.close();await rm(home,{recursive:true,force:true});}
 });
+
+
+test('regenerated cover replaces the original binding but preserves a later user selection',async()=>{
+ const home=await mkdtemp(path.join(tmpdir(),'studio-cover-rebind-')),repo=new StudioRepository(path.join(home,'db.sqlite')),service=new StudioService(home,repo);
+ try{
+  const {project,conversation}=service.createProject('fixture','article','p');
+  const make=(name:string)=>service.artifacts.save({ownerType:'project',ownerId:project.id,bytes:Buffer.from(name),role:'cover',format:'cover_landscape',width:1536,height:654,mime:'image/png',extension:'png',title:name,sourceRevision:project.revision});
+  const old=await make('old'),fresh=await make('fresh'),manual=await make('manual'),late=await make('late');
+  service.saveComposition(project.id,{coverLandscape:old.id},0,project.revision,'old');
+  service.jobs.register('image_generate',async input=>({assetId:(input as any).output}));
+  const submit=(output:string,previousCoverId:string,key:string)=>service.jobs.submit({kind:'image_generate',ownerType:'project',ownerId:project.id,conversationId:conversation.id,input:{projectId:project.id,contentRevision:project.revision,format:'cover_landscape',output,previousCoverId},config:{}},key);
+  const first=submit(fresh.id,old.id,'first');await service.jobs.wait(first.id,5000);await service.jobs.deliver();
+  expect(repo.get<any>('composition',project.id)?.data.value.coverLandscape).toBe(fresh.id);
+  const layout=repo.get<any>('composition',project.id)!;service.saveComposition(project.id,{coverLandscape:manual.id},layout.revision,project.revision,'manual');
+  const second=submit(late.id,old.id,'late');await service.jobs.wait(second.id,5000);await service.jobs.deliver();
+  expect(repo.get<any>('composition',project.id)?.data.value.coverLandscape).toBe(manual.id);
+ }finally{await service.close();repo.close();await rm(home,{recursive:true,force:true});}
+});

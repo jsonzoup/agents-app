@@ -43,7 +43,7 @@ import { StudioEngine } from "./engine";
 import { bodyCharacterCount, explicitLengthRequirement } from "./writing-constraints";
 import { videoInspection } from "./video-inspection";
 import { searchWeb, searchFilters } from "./search";
-import { validateSources } from "./source-management";
+import { validateSources, nominateSource } from "./source-management";
 import { sourcePolicy, sourcePolicyVersion, knowledgeDocumentReason, catalogPolicyForUrl, irrelevantPage } from "./source-policy";
 import { matchedEntities } from "./knowledge-terms";
 import { entityCategory, existingEntity, validEntityEvidence } from "./entity-catalog";
@@ -117,7 +117,8 @@ export class StudioService {
         const input=job.data.input as ImageInput,result=job.data.result as {assetId:string;stale?:boolean};
         const field=input.format==='cover_portrait'?'coverPortrait':input.format==='cover_landscape'?'coverLandscape':input.format==='cover_toutiao'?'coverToutiao':input.format==='cover_toutiao_list'?'coverToutiaoList':undefined;
         const project=repo.get('project',input.projectId),layout=repo.get<SavedComposition>('composition',input.projectId);
-        if(field&&!result.stale&&project?.revision===input.contentRevision&&!layout?.data.value[field]){
+        const initialCover=(input as ImageInput & { previousCoverId?: string | null }).previousCoverId;
+        if(field&&!result.stale&&project?.revision===input.contentRevision&&(!layout?.data.value[field] || initialCover !== undefined && layout?.data.value[field] === initialCover)){
           await this.artifacts.inspect(result.assetId);
           this.saveComposition(input.projectId,{[field]:result.assetId},layout?.revision??0,input.contentRevision,`cover-complete:${job.id}:${layout?.revision??0}`);
         }
@@ -504,6 +505,16 @@ ${researchEfficiency}
       const conversation = this.repo.conversation("project", id);
       return { project, conversation };
     });
+  }
+  startProject(text: string, idempotencyKey: string, topicId?: string) {
+    const message = z.string().trim().min(1).max(32000).parse(text);
+    return this.repo.transaction(() => this.repo.once("project-start", idempotencyKey, digest({ message, topicId }), () => {
+      const topic = topicId ? this.repo.get<{ title: string }>("topic", topicId) : undefined;
+      if (topicId && !topic) throw new StudioError("NOT_FOUND", "选题不存在。", 404);
+      const created = this.createProject(topic?.data.title ?? "新的创作", "article", idempotencyKey, topicId);
+      this.accept(created.conversation, message, `${idempotencyKey}:intent`, [], "user", topicId ? "goal" : "chat");
+      return created;
+    }));
   }
   requestGeneration(id: string, input: GenerationSelection, expectedRevision: number, idempotencyKey: string) {
     const selection = generationSchema.parse(input);
@@ -1494,6 +1505,7 @@ ${researchEfficiency}
         return this.hotspots.article(conversation.ownerId, args.topicId, doc.data, { useful: args.useful, quote: args.quote, reason: args.reason });
       }),
       hotspot_status: tool("读取本轮热点、已入库/拒绝文章及累计网站贡献；恢复先读此工具。", {}, true, async () => this.hotspots.detail(conversation.ownerId)),
+      source_nominate: tool("将当前研究实际阅读、值得持续关注的公开站点或栏目登记为待验证知识源；须提供已归档原文的逐字证据及价值理由，不自动启用、不开通整站抓取。", { title: z.string().trim().min(1).max(200), url: z.string().url(), evidence: evidenceSchema, reason: z.string().trim().min(10).max(1000) }, false, async args => nominateSource(this.repo, args, conversation.id)),
       source_list: tool("读取已验证且启用的免费公开信源及栏目，可选观察视角；未验证候选不会返回为可用。", { lens: z.enum(["researcher", "product", "investor", "developer", "ceo", "educator", "enthusiast"]).optional(), offset: z.number().int().min(0).default(0) }, true, async args => {
         // All catalogue entries are bounded by explicit registration. Apply
         // lens before paging so a page of other lenses cannot hide matches.
@@ -1753,6 +1765,8 @@ ${researchEfficiency}
         if (visual?.data.stale) throw new StudioError("VISUAL_SPEC_STALE", `正文修改使视觉规格失效，图片尚未提交或收费。先用 project_read 读取当前正文及 visual_spec，再调用 visual_spec_save（expectedRevision=${visual.revision}，expectedContentRevision=${project.revision}）核对并更新规格，然后继续本批图片；不要重复提交旧规格。`, 422);
         const previous=[...this.repo.scan<StudioJob>('job',{ownerId:project.id,kind:'image_generate'})].sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).find(job=>{
           const input=job.data.input as {prompt:string;role:string;size:string;format?:string;contentRevision:number;visualRevision?:number},provider=(job.data.config as {providers?:{image?:{url:string;model:string}}})?.providers?.image;
+          const priorAsset=job.data.state==='succeeded'?this.repo.get('asset',String((job.data.result as {assetId?:string})?.assetId??''))?.data:undefined;
+          if (['cover_landscape','cover_toutiao'].includes(String(args.format)) && priorAsset && Number(priorAsset.width)/Number(priorAsset.height) < 2.25) return false;
           return input.prompt===args.prompt&&input.role===args.role&&input.size===args.size&&input.format===args.format&&input.contentRevision===project.revision&&input.visualRevision===visual?.revision&&provider?.url===snapshot.image.url&&provider.model===snapshot.image.model&&['queued','running','waiting','succeeded','failed','interrupted'].includes(job.data.state);
         });
         if(previous){
@@ -1765,7 +1779,7 @@ ${researchEfficiency}
           }
           if(previous.data.submission&&previous.data.submission!=='not_submitted')throw new StudioError('IMAGE_EXISTING_ATTEMPT',`相同图片任务 ${previous.id} 已提交，请job_read/job_retry恢复，不能换key重复付费。`,409);
         }
-        return this.jobs.submit({ kind: "image_generate", ownerType: "project", ownerId: project.id, conversationId: conversation.id, input: { projectId: project.id, sessionId: conversation.sessionId, contentRevision: project.revision, visualRevision: visual?.revision, prompt: args.prompt, role: args.role, size: args.size, ...(args.format ? { format: args.format } : {}) }, config: this.settings.describe(snapshot) }, args.idempotencyKey);
+        return this.jobs.submit({ kind: "image_generate", ownerType: "project", ownerId: project.id, conversationId: conversation.id, input: { projectId: project.id, sessionId: conversation.sessionId, contentRevision: project.revision, visualRevision: visual?.revision, prompt: args.prompt, role: args.role, size: args.size, ...(args.format ? { format: args.format } : {}), ...(args.format?.startsWith("cover_") ? { previousCoverId: this.repo.get<SavedComposition>("composition", project.id)?.data.value[({cover_portrait:"coverPortrait",cover_landscape:"coverLandscape",cover_toutiao:"coverToutiao",cover_toutiao_list:"coverToutiaoList"} as const)[args.format as "cover_portrait" | "cover_landscape" | "cover_toutiao" | "cover_toutiao_list"]] ?? null } : {}) }, config: this.settings.describe(snapshot) }, args.idempotencyKey);
       }),
       asset_list: tool("列出本作品当前有效素材的准确ID、类型、尺寸、内容版本及原始口播顺序。排版绑定失败时先查本工具，禁止猜测ID；支持分页。", { view: z.enum(["images", "video", "files"]).optional(), offset: z.number().int().nonnegative().default(0) }, true, async args => this.repo.projectAssets(projectOnly().id, { scope: "current", view: args.view, offset: args.offset, limit: 50 })),
       asset_read: tool("检查当前项目已登记素材的字节完整性，返回访问链接；文件存在不代表已实际看图或听音。", { assetId: key }, true, async args => {
