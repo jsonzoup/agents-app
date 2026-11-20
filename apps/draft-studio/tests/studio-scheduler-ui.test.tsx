@@ -6,6 +6,7 @@ for (const key of ["window", "document", "navigator", "HTMLElement", "Element", 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 mock.module("next/navigation", () => ({ useRouter: () => ({ push() {} }) }));
 const { render, fireEvent, waitFor, cleanup } = await import("@testing-library/react");
+const { default: HotspotSchedules } = await import("../app/studio/HotspotSchedules");
 const { default: ResearchSchedule } = await import("../app/studio/ResearchSchedule");
 
 test("research settings edit multiple daily times, persist timezone, reload, and switch back to intervals", async () => {
@@ -45,4 +46,11 @@ test("research settings edit multiple daily times, persist timezone, reload, and
     expect(writes[1]).toMatchObject({ expectedRevision: 2, value: { mode: "interval", intervalHours: 3 } });
     expect(writes[1].value.times).toBeUndefined(); expect(writes[1].value.timeZone).toBeUndefined();
   } finally { cleanup(); globalThis.fetch = oldFetch; }
+});
+
+
+test("hotspot direction shows the global default and cannot be saved empty",async()=>{
+ const old=globalThis.fetch,writes:any[]=[];let items:any[]=[{id:"default",revision:1,data:{enabled:true,direction:"",times:["08:00"],promotionThreshold:10,nextAt:"2026-11-03T00:00:00Z"}}];
+ globalThis.fetch=(async(url:string,init?:RequestInit)=>{if(url.endsWith("/session"))return Response.json({token:"fixture"});if(init?.method==="PUT"){writes.push(JSON.parse(String(init.body)));return Response.json({});}return Response.json({items});}) as typeof fetch;
+ const view=render(<HotspotSchedules onRun={()=>{}}/>);try{await waitFor(()=>expect(view.getByText(/默认 AI 热点嗅探/)).toBeDefined());fireEvent.click(view.getByText(/默认 AI 热点嗅探/));const input=view.getByLabelText("关注方向") as HTMLInputElement;expect(input.value).toBe("AI 全局热点");fireEvent.change(input,{target:{value:" "}});expect((view.getByRole("button",{name:"保存任务"}) as HTMLButtonElement).disabled).toBe(true);fireEvent.change(input,{target:{value:"AI 教育"}});fireEvent.change(view.getByLabelText("执行方式"),{target:{value:"interval"}});fireEvent.change(view.getByLabelText("间隔（小时）"),{target:{value:"6"}});fireEvent.click(view.getByRole("button",{name:"保存任务"}));await waitFor(()=>expect(writes[0].value).toMatchObject({direction:"AI 教育",mode:"interval",intervalHours:6}));}finally{cleanup();globalThis.fetch=old;}
 });

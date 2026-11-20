@@ -3,6 +3,7 @@
 export function modelToolResult(name:string,value:unknown):unknown {
  if(!value||typeof value!=='object'||Array.isArray(value))return value;
  const result=value as Record<string,any>;
+ if(name==='research_create' && result.saved===false) return result;
  if(['document_read','web_read','document_archive'].includes(name)&&Array.isArray(result.data?.paragraphs)){
   const {text:_text,...data}=result.data;
   return {...result,data};

@@ -5,6 +5,7 @@ import { useState, useEffect, useRef, type ReactNode } from "react";
 import { studioRequest } from "./api";
 import { Home, Layers, FileText, BookOpen, Settings, PanelLeftClose, ChartNoAxesCombined } from "lucide-react";
 import "./studio.css";
+import "./knowledge-wiki.css";
 const links = [["/studio", "小墨工作台", Home], ["/topics", "选题池", Layers], ["/projects", "作品", FileText], ["/knowledge", "知识库", BookOpen], ["/analytics", "数据分析", ChartNoAxesCombined], ["/settings", "设置", Settings]] as const;
 type Capabilities = { tools: { name: string; description: string }[]; skills: { name: string; description: string }[]; knowledge: { status: string; semanticAvailable?: boolean }; providers: Record<string, { configured: boolean; model: string }>; dependencies: { name: string; available: boolean; reason?: string }[]; checkedAt: string };
 export default function Shell({ children }: { children: ReactNode }) {

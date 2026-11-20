@@ -88,7 +88,7 @@ test("knowledge separates four views, cards open right document dialog, Escape c
     if (url.endsWith("/collection")) return Response.json(collectionStatus);
     const body = url.includes("/documents/doc-one?") ? { data: { title: "Archived original", url: "https://example.com/story", version: 1, fetchedAt: "2026-01-01", paragraphs: [{ id: "p1", text: "An exact, registered original paragraph." }] } }
       : url.includes("/documents?") ? { total: 1, items: [{ id: "doc-one", revision: 1, updatedAt: "2026-01-01", data: { title: "Original card", url: "https://example.com/story", latest: 1 } }] }
-      : url.includes("/knowledge/graph") ? emptyGraph : url.includes("/knowledge/engine") ? { readiness: { code: "ready", label: "Ready" } } : { items: [], total: 0 };
+      : url.includes("/knowledge/graph") || url.includes("/knowledge/wiki/graph") ? emptyGraph : url.includes("/knowledge/engine") ? { readiness: { code: "ready", label: "Ready" } } : { items: [], total: 0 };
     return Response.json(body);
   };
   const view = render(<Workspace/>);
@@ -102,6 +102,7 @@ test("knowledge separates four views, cards open right document dialog, Escape c
     fireEvent(dialog, new dom.window.Event("cancel", { bubbles: true, cancelable: true }));
     await waitFor(() => expect(view.queryByRole("dialog")).toBeNull()); expect(document.activeElement).toBe(card);
     fireEvent.click(view.getByRole("button", { name: "知识词条" }));
+    fireEvent.click(await view.findByRole("button", { name: "词条索引" }));
     await waitFor(() => expect(view.getByText(/暂无已登记的知识条目/)).toBeDefined()); expect(location.search).toBe("?view=wiki");
     fireEvent.click(view.getByRole("button", { name: "检索探索" }));
     await waitFor(() => expect(view.getByText("沿着问题检索与探索")).toBeDefined());
@@ -126,17 +127,16 @@ test("manual source form submits a pending public source without exposing settin
 test("wiki displays researched company summary separately from missing knowledge and offers agent research", async () => {
   const oldFetch = globalThis.fetch;
   history.replaceState(null, "", "/knowledge?view=wiki");
-  (globalThis as any).fetch = async () => Response.json({ ...emptyGraph, entities: [{ id: "deepseek", name: "DeepSeek", type: "公司", summary: "DeepSeek 开发开放模型，模型卡说明评测条件与使用限制。", sources: [], sourceCount: 0, degree: 0 }], relations: [] });
+  (globalThis as any).fetch = async (url: string) => Response.json(url.includes("/entries/deepseek") ? { id: "deepseek", name: "DeepSeek", type: "公司", summary: "DeepSeek 开发开放模型，模型卡说明评测条件与使用限制。", sources: [], relations: [] } : url.includes("/entries?") ? { items: [{ id: "deepseek", name: "DeepSeek", type: "公司" }], total: 1 } : { ...emptyGraph, entities: [{ id: "deepseek", name: "DeepSeek", type: "公司", summary: "DeepSeek 开发开放模型，模型卡说明评测条件与使用限制。", sources: [], sourceCount: 0, degree: 0 }], relations: [] });
   const view = render(<Workspace/>);
   try {
     await waitFor(() => expect(view.getByRole("button", { name: /DeepSeek/ })).toBeDefined());
     fireEvent.click(view.getByRole("button", { name: /DeepSeek/ }));
-    expect(view.getByText("DeepSeek 开发开放模型，模型卡说明评测条件与使用限制。")).toBeDefined();
+    await waitFor(() => expect(view.getByText("DeepSeek 开发开放模型，模型卡说明评测条件与使用限制。")).toBeDefined());
     expect(view.queryByText(/内置视觉实体目录|蓝色、鲸鱼/)).toBeNull();
     expect(view.getByRole("button", { name: "让小墨研究补全" })).toBeDefined();
-    fireEvent.click(view.getByLabelText("查看历史知识图谱"));
-    await waitFor(() => expect(view.getByRole("button", { name: /DeepSeek/ })).toBeDefined());
-    fireEvent.click(view.getByRole("button", { name: /DeepSeek/ }));
-    expect((view.getByRole("button", { name: "让小墨研究补全" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(view.queryByLabelText("查看历史知识图谱")).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "知识图谱" }));
+    await waitFor(() => expect(view.queryByLabelText("查看历史知识图谱")).toBeNull());
   } finally { cleanup(); globalThis.fetch = oldFetch; history.replaceState(null, "", "/knowledge"); }
 });

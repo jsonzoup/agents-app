@@ -73,6 +73,9 @@ add(["ai-business"], "公开 RSS → 限定 AI 专题单篇", "企业 AI 治理�
 add(["the-rundown"], "公开新闻目录 → /news/ 单篇", "AI 模型、产品与产业变化，关键判断回溯原始报道", ["^/news/(?!about/?$|page(?:/|$)|images(?:/|$))[^/]+/?$"], { topicRequired: true, extract: "只读公开新闻正文；newsletter 摘要、广告、课程、工具目录与推广内容排除。转载与聚合不增加独立证据数。" });
 add(["the-neuron"], "公开 Atom → news/newsletter 单篇", "AI 商业应用和技术更新，聚合内容作为线索", ["^/(?:news|newsletter)/(?![^/]*(?:dedicated-send|academy))[^/]+/?$"], { topicRequired: true, extract: "不将订阅简介当全文；广告专送和 Academy 营销排除。只有可读的免费完整单篇可归档，缺失正文或访问检查保持待验证，关键事实追溯其外链原文。" });
 
+add(["aihot"], "官方 MCP → 六类 AI 动态及原始来源；热点、时间线与日周月报辅助研究", "教程、产品、行业、论文、模型、观点及事件脉络", [], { discoveryOnly: true, extract: "聚合摘要与 AI 综述不能作为独立原文；通过 aihot_query 发现并回溯原始发布，保留原帖与来源归属。" });
+add(["ainews"], "公开新闻目录 → /p/ 单篇完整报道", "AI 技术、商业、产品与社会影响报道", ["^/p/[^/]+/?$"], { topicRequired: true, extract: "只读取完整公开文章主体，保留作者与日期；付费预览、订阅、播客目录与站点介绍排除。" });
+
 export const sourcePolicies: readonly SourcePolicy[] = rules;
 export function sourcePolicy(id: string) { return rules.find(rule => rule.id === id); }
 /** Only server-validated declarations are stored on a feed. Hard exclusions survive upgrades. */

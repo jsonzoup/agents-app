@@ -38,6 +38,10 @@ class Review extends LlmAdapter {
   counts = new Map<string, number>();
   onFinal?: () => void;
   skipFinal = false;
+  repeatInvalid=false;
+  rating = 95;
+  improvement='无需改进';
+  repairPlan?:{dimension:string;quote:string;reason:string;action:string;acceptance:string}[];
   status:"passed"|"failed"|"incomplete"="passed";
   observationQuote?:string;
   quote="编码提速不能直接证明端到端交付提速。";
@@ -59,10 +63,10 @@ class Review extends LlmAdapter {
       yield {type:'block-start',index:0,blockType:'text'};
       yield {type:'block-end',index:0,block:{type:'text',text:'检查已完成，尚未提交。'}};
       yield {type:'finish',reason:{kind:'stop'}};
-    } else if (step === skills.length + 1 || this.skipFinal && step === skills.length + 2) {
+    } else if (step === skills.length + 1 || this.repeatInvalid || this.skipFinal && step === skills.length + 2) {
       this.onFinal?.();
       yield { type: "block-start", index: 0, blockType: "tool-call" };
-      yield { type: "block-end", index: 0, block: { type: "tool-call", id: ToolCallId(`${id}-${step}`), name: "review_result_submit", arguments: JSON.stringify({ status: this.status, issues: this.issues,observations:observations(this.observationQuote??this.quote) }) } };
+      yield { type: "block-end", index: 0, block: { type: "tool-call", id: ToolCallId(`${id}-${step}`), name: "review_result_submit", arguments: JSON.stringify({ status: this.status, issues: this.issues,repairPlan:this.repairPlan,scores:Object.fromEntries(["value","depth","clarity","engagement","reliability"].map(key=>[key,{score:this.rating,quote:this.quote,reason:"依据正文的具体内容作出判断。",improvement:this.improvement}])),observations:observations(this.observationQuote??this.quote) }) } };
       yield { type: "finish", reason: { kind: "tool-calls" } };
     } else {
       yield { type: "block-start", index: 0, blockType: "text" };
@@ -71,6 +75,28 @@ class Review extends LlmAdapter {
     }
   }
 }
+test('two low scores stop further generation and retain the current score', async () => {
+  const home=await mkdtemp(path.join(tmpdir(),'draft-score-limit-')),repo=new StudioRepository(path.join(home,'db.sqlite')),adapter=new Review(),service=new StudioService(home,repo,{adapter});
+  service.jobs.deliver=async()=>undefined;adapter.rating=85;
+  adapter.improvement='解释编码效率如何影响全程交付，并明确瓶颈与适用条件。';
+  adapter.repairPlan=[{dimension:'depth',quote:adapter.quote,reason:'正文缺少局部效率到整体结果的机制说明。',action:adapter.improvement,acceptance:'读者能复述制约整体交付的环节，论点保持原证据边界。'}];
+  try {
+    const p=service.createProject('评分','article','p'), first=service.saveArticle(p.project.id,'评分',adapter.quote,1);
+    seedEditorial(service,first.id);const tools=service.tools(p.conversation),signal=new AbortController().signal;
+    const job1=await tools.quality_review_submit.execute({expectedRevision:first.revision,idempotencyKey:'one'},signal) as any;
+    const result1=(await service.jobs.wait(job1.id,10000)).data.result as any;
+    expect(result1.report.totalScore).toBe(85);expect(result1.report.status).toBe('failed');
+    expect(result1.feedback.repairPlan[0].acceptance).toContain('复述');
+    const next=service.saveArticle(first.id,'评分',adapter.quote+' 这是补充说明。',first.revision,'agent');seedEditorial(service,next.id);
+    const job2=await tools.quality_review_submit.execute({expectedRevision:next.revision,idempotencyKey:'two'},signal) as any;
+    const result2=(await service.jobs.wait(job2.id,10000)).data.result as any;
+    expect(result2.cycle.data.status).toBe('stopped');
+    const previous=(repo.list<any>('review_input').items.find(r=>r.data.revision===next.revision)!.data.priorReviews[0]);
+    expect(previous.totalScore).toBe(85);expect(previous.scores.depth.improvement).toBe(adapter.improvement);expect(previous.repairPlan).toEqual(adapter.repairPlan);
+    await expect(tools.article_save.execute({title:'不应继续',body:adapter.quote,expectedRevision:next.revision,idempotencyKey:'blocked'},signal)).rejects.toThrow('本次生成已停止');
+    const {scoreForProject}=await import('../lib/studio/editorial-score');expect(scoreForProject(repo,repo.get('project',first.id))?.total).toBe(85);
+  } finally {await service.close();repo.close();await rm(home,{recursive:true,force:true});}
+},30000);
 test("independent Harness loads all review skills, binds hashes, releases its handle and never delivers a stale version", async () => {
   const home = await mkdtemp(path.join(tmpdir(), "draft-review-")), repo = new StudioRepository(path.join(home, "db.sqlite")), adapter = new Review(), service = new StudioService(home, repo, { adapter });
   // Suppress result dispatch into an MCP writer: this test exercises the real
@@ -258,5 +284,50 @@ test('explicit incomplete submissions retain checkpoint findings and accept exac
  try{const p=service.createProject('检查点','article','p');const current=service.saveArticle(p.project.id,'检查点',adapter.quote,1,'agent',undefined,['交付效率']);seedEditorial(service,current.id);
  adapter.onFinal=()=>{const review=[...repo.scan<any>('review_input')].find(r=>r.data.projectId===current.id)!;repo.put('review_checkpoint',review.id,{checked:['原句'],findings:[{quote:adapter.quote,reason:'仍需检查具体范围'}],remaining:['标题'],status:'incomplete'},0);};
  const job=await service.tools(p.conversation).quality_review_submit.execute({expectedRevision:current.revision,idempotencyKey:'partial'},new AbortController().signal) as any;const done=await service.jobs.wait(job.id,10000);expect(done.data.state).toBe('succeeded');const report=repo.get<any>('quality_report',(done.data.result as any).reportId)!;expect(report.data.status).toBe('incomplete');expect(report.data.checkpoint.remaining).toEqual(['标题']);expect(report.data.coverage.text).toBe(false);
+ }finally{await service.close();repo.close();await rm(home,{recursive:true,force:true});}
+},20000);
+
+test('unchanged failed text review returns the saved failure instead of starting another reviewer',async()=>{
+ const home=await mkdtemp(path.join(tmpdir(),'draft-review-dedup-')),repo=new StudioRepository(path.join(home,'db.sqlite')),adapter=new Review(),service=new StudioService(home,repo,{adapter});service.jobs.deliver=async()=>undefined;
+ try{
+  service.jobs.register('quality_review',async()=>{throw new Error('fixture review environment unavailable');});
+  const p=service.createProject('故障收敛','article','p'),current=service.saveArticle(p.project.id,'故障收敛',adapter.quote,1);seedEditorial(service,current.id);
+  const tools=service.tools(p.conversation),signal=new AbortController().signal;
+  const first=await tools.quality_review_submit.execute({expectedRevision:current.revision,idempotencyKey:'first'},signal) as any;
+  expect((await service.jobs.wait(first.id,5000)).data.state).toBe('failed');
+  const repeat=await tools.quality_review_submit.execute({expectedRevision:current.revision,idempotencyKey:'different'},signal) as any;
+  expect(repeat.id).toBe(first.id);expect(repeat.reused).toBe(true);expect(repeat.blocked).toBe(true);
+  expect(repo.list('job',{equals:{kind:'quality_review'}}).total).toBe(1);expect(repo.get('quality_cycle',current.id)?.data.attempts).toBe(1);
+ }finally{await service.close();repo.close();await rm(home,{recursive:true,force:true});}
+},15000);
+
+test('repeated invalid feedback stops at the protocol limit and returns its original error and checkpoint',async()=>{
+ const home=await mkdtemp(path.join(tmpdir(),'draft-review-protocol-')),repo=new StudioRepository(path.join(home,'db.sqlite')),adapter=new Review(),service=new StudioService(home,repo,{adapter});service.jobs.deliver=async()=>undefined;
+ adapter.rating=85;adapter.repeatInvalid=true;
+ try{
+  const p=service.createProject('反馈缺失','article','p'),current=service.saveArticle(p.project.id,'反馈缺失',adapter.quote,1);seedEditorial(service,current.id);const before=repo.get('project',current.id);
+  adapter.onFinal=()=>{const review=repo.list<any>('review_input').items[0];if(!repo.get('review_checkpoint',review.id))repo.put('review_checkpoint',review.id,{checked:['正文'],findings:[{quote:adapter.quote,reason:'具体机制需核实'}],remaining:['提交结果'],status:'incomplete'},0);};
+  const tools=service.tools(p.conversation),signal=new AbortController().signal;
+  const job=await tools.quality_review_submit.execute({expectedRevision:current.revision,idempotencyKey:'invalid'},signal) as any;
+  const done=await service.jobs.wait(job.id,15000);expect(done.data.state).toBe('failed');expect(done.data.errorCode).toBe('REVIEW_PROTOCOL_LIMIT');
+  const result=await tools.quality_report_read.execute({jobId:job.id},signal) as any;
+  expect(result.report.error.first.code).toBe('REVIEW_FEEDBACK_INCOMPLETE');expect(result.report.checkpoint.remaining).toEqual(['提交结果']);
+  expect(adapter.counts.get(result.report.reviewerSessionId)).toBe(10);
+  expect(repo.get('project',current.id)).toEqual(before);
+ }finally{await service.close();repo.close();await rm(home,{recursive:true,force:true});}
+},25000);
+
+test('title-only correction reviews the promise locally and does not rerun full body review',async()=>{
+ const home=await mkdtemp(path.join(tmpdir(),'draft-title-review-')),repo=new StudioRepository(path.join(home,'db.sqlite')),adapter=new Review(),service=new StudioService(home,repo,{adapter});service.jobs.deliver=async()=>undefined;
+ try{
+  const p=service.createProject('原题','article','p'),current=service.saveArticle(p.project.id,'原题',adapter.quote,1);seedEditorial(service,current.id);
+  const tools=service.tools(p.conversation),signal=new AbortController().signal;
+  const first=await tools.quality_review_submit.execute({expectedRevision:current.revision,idempotencyKey:'first'},signal) as any;
+  expect((await service.jobs.wait(first.id,10000)).data.state).toBe('succeeded');
+  const next=service.saveArticle(current.id,'局部提速为何仍需全程核验',current.data.body,current.revision,'agent');seedEditorial(service,next.id);
+  const second=await tools.quality_review_submit.execute({expectedRevision:next.revision,idempotencyKey:'title'},signal) as any;
+  const done=await service.jobs.wait(second.id,10000);expect(done.data.state).toBe('succeeded');
+  const report=repo.get<any>('quality_report',(done.data.result as any).reportId)!;
+  expect(report.data.reviewPlan.mode).toBe('delta');expect(report.data.reviewPlan.changed).toEqual(['title']);expect(report.data.status).toBe('passed');
  }finally{await service.close();repo.close();await rm(home,{recursive:true,force:true});}
 },20000);

@@ -58,6 +58,8 @@ test("paragraph index recalls old and current originals, expands bilingual alias
     repo.put("knowledge_entity", "nvidia", { name: "英伟达", aliases: ["NVIDIA"] }, 0);
     const result = await knowledge.search("NVIDIA", 12);
     expect(result.hits.map(hit => hit.documentVersion).sort()).toEqual([1, 2]);
+    expect(result.hits.find(hit => hit.documentVersion === 1)).toMatchObject({isLatest:false, latestVersion:2, fetchedAt:original.data.fetchedAt});
+    expect(result.hits.find(hit => hit.documentVersion === 2)).toMatchObject({isLatest:true, latestVersion:2});
     expect(result.warnings).toContain("weknora暂不可用，保留原文关键词检索。");
     result.hits.forEach(hit => expect(validateEvidence(repo, { documentId: hit.documentId, documentVersion: hit.documentVersion, paragraphId: hit.paragraphId, quote: hit.quote }).quote).toBe(hit.quote));
     expect((await knowledge.search("供电", 12)).hits[0].documentVersion).toBe(1);

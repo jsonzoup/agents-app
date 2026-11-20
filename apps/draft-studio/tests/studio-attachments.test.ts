@@ -6,7 +6,24 @@ import sharp from "sharp";
 import { StudioRepository } from "../lib/studio/repository";
 import { StudioService } from "../lib/studio/service";
 import { StudioAttachments } from "../lib/studio/attachments";
+import { StudioMedia } from "../lib/studio/media";
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from "@deepseek-ai/dsh-llm";
+
+test('reference images are sent as bytes to image edits and restricted to their conversation', async()=>{
+ const home=await mkdtemp(path.join(tmpdir(),'draft-image-reference-')),repo=new StudioRepository(path.join(home,'db.sqlite')),service=new StudioService(home,repo),original=globalThis.fetch;
+ const png=await sharp({create:{width:40,height:40,channels:3,background:'red'}}).png().toBuffer();let calls=0;
+ try{
+  await service.settings.save({image:{url:'https://example.test/v1/images/generations',model:'gpt-image-2',apiKey:'fixture'}});
+  const project=service.createProject('reference','article','p'),other=service.createProject('other','article','p2');
+  const upload=await service.uploadAttachment(project.conversation,{type:'image',mediaType:'image/png',data:png.toString('base64')});
+  const id=String(upload.attachment.attachmentId);
+  globalThis.fetch=(async(url:any,init:any)=>{calls++;expect(String(url)).toBe('https://example.test/v1/images/edits');const body=JSON.parse(String(init.body));expect(body.async).toBe(true);expect(body.image[0]).toStartWith('data:image/png;base64,');expect(await sharp(Buffer.from(body.image[0].split(',')[1],'base64')).metadata()).toMatchObject({width:40,height:40});return new Response(JSON.stringify({data:[{b64_json:png.toString('base64')}]}));}) as typeof fetch;
+  const media=new StudioMedia(repo,service.artifacts,service.settings),context={signal:new AbortController().signal,submitting:()=>{},checkpoint:()=>{}};
+  const input={projectId:project.project.id,sessionId:project.conversation.sessionId,contentRevision:project.project.revision,prompt:'保留主体并调整背景',role:'illustration' as const,size:'1536x1024' as const,referenceImageId:id};
+  await media.image(input,context);expect(calls).toBe(1);
+  await expect(media.image({...input,projectId:other.project.id,sessionId:other.conversation.sessionId},context)).rejects.toThrow('不属于当前聊天');expect(calls).toBe(1);
+ }finally{globalThis.fetch=original;await service.close();repo.close();await rm(home,{recursive:true,force:true});}
+});
 
 test('MiMo native image upload reaches OpenAI image_url serialization; foreign and changed references are rejected before fetch',async()=>{
  const home=await mkdtemp(path.join(tmpdir(),'draft-mimo-image-')),repo=new StudioRepository(path.join(home,'db.sqlite')),service=new StudioService(home,repo);

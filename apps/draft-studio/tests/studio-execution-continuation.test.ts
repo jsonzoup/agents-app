@@ -107,6 +107,7 @@ test('native completed delivery stops at its committed step without reentrant go
  try{
   new StudioExecutionBudget(repo).start(c);await runtime.prompt(c,'selected outputs',undefined,'goal');const agent=(await runtime.get(c)).agent;await agent.whenIdle();await new Promise(r=>setTimeout(r,30));
   expect(adapter.calls).toBe(1);expect(runtime.ctx.goals.get(agent)?.phase).toBe('complete');expect(new StudioExecutionBudget(repo).status(c)?.reason).toBe('delivered');
+  expect(repo.get('work_report',`${c.id}:${new StudioExecutionBudget(repo).status(c)!.startedAt}`)?.data).toMatchObject({status:'incomplete',remaining:['处理当前文本审校未通过的问题']});
  }finally{await runtime.close();repo.close();await rm(home,{recursive:true,force:true});}
 });
 
@@ -142,7 +143,7 @@ test('render submission reuses saved scene code and rejects empty/truncated asse
   const ids:Record<string,string>={};
   for(const role of ['cover','narration','word_timestamps']){const a=await service.artifacts.save({ownerType:'project',ownerId:project.id,bytes:Buffer.from(role),extension:'txt',mime:'text/plain',role,title:role,sourceRevision:1});ids[role]=a.id;}
   const args={spec:{orientation:'portrait',coverAssetId:ids.cover,scenes:[{id:'one',narration:'one',duration:10,audioAssetId:ids.narration,timestampAssetId:ids.word_timestamps},{id:'two',narration:'two',duration:10,audioAssetId:ids.narration,timestampAssetId:ids.word_timestamps}]},expectedRevision:1,sectionRevision:saved.revision,idempotencyKey:'render'};
-  service.prepareVideo=(async()=>({gaps:[],dependencies:[],scenes:args.spec.scenes,coverAssetId:ids.cover})) as any;
+  service.prepareVideo=(async()=>({gaps:[],dependencies:[],scenes:args.spec.scenes,coverAssetId:ids.cover,compositionRevision:0,scriptRevision:undefined})) as any;
   let submitted:any;service.jobs.submit=((job:any)=>{submitted=job;return{id:'accepted'};}) as any;
   expect((await tools.video_render_submit.execute(args,signal) as any).id).toBe('accepted');
   expect(submitted.input.spec.sceneCode).toBe(sceneCode);
@@ -159,12 +160,13 @@ test('automatic receipt reconciles an already committed passed edition without a
  try{
   const c=repo.conversation('project','p');repo.put('project','p',{status:'draft',contentHash:'hash'},0);
   repo.put('intent','i',{conversation:c,source:'user',text:'ordinary request'},0);
-  repo.put('delivery','d',{projectId:'p',status:'delivered',contentRevision:1,contentHash:'hash',intentId:'i',missingOutputs:[]},0);
+  repo.put('delivery','d',{projectId:'p',status:'delivered',contentRevision:1,contentHash:'hash',intentId:'i',missingOutputs:[],coverage:{text:true}},0);
   repo.append(c.id,'harness.event',{type:'tool/call',data:{turn:1,step:1,callId:'d',name:'mcp__draft_studio__delivery_save'}});
   repo.append(c.id,'harness.event',{type:'tool/result',data:{turn:1,step:1,message:{toolCallId:'d',isError:false}}});
-  const agent=(await runtime.get(c)).agent;runtime.ctx.goals.create(agent,{objective:'ordinary request'});new StudioExecutionBudget(repo).start(c);
+  const agent=(await runtime.get(c)).agent;runtime.ctx.goals.create(agent,{objective:'ordinary request'});new StudioExecutionBudget(repo).start(c,Date.now()-1000);
   await runtime.prompt(c,'automatic result',createUserMessage({source:{kind:'draft-studio-recovery',form:'notice'},content:[{type:'text',text:'automatic result'}]}));
   expect(adapter.calls).toBe(0);expect(runtime.ctx.goals.get(agent)?.phase).toBe('complete');expect(new StudioExecutionBudget(repo).status(c)?.reason).toBe('delivered');
+  expect(repo.get('work_report',`${c.id}:${new StudioExecutionBudget(repo).status(c)!.startedAt}`)?.data.status).toBe('completed');
  }finally{await runtime.close();repo.close();await rm(home,{recursive:true,force:true});}
 });
 

@@ -30,6 +30,11 @@ test('model tools expose explicit schemas, split create/update, reuse selected e
  const doc=archiveDocument(repo,{url:'https://unit.example/original',title:'原始资料',publisher:'Unit',text:'公开资料说明局部效率不能代表整体结果。'}),ref={documentId:doc.data.documentId,documentVersion:1,paragraphId:doc.data.paragraphs[0].id,quote:doc.data.text};
  const selected=await t.evidence_select.execute(ref,signal) as any;
  const brief={question:'局部效率为什么不能代表整体',thesis:'局部效率不能证明整体交付同步改善。',mechanism:'等待与验收环节仍会影响最终交付。',readerValue:'帮助小型团队选择应该优化的实际环节。',readerSituation:'小团队需要决定预算',method:'mechanism',connectionReason:'比较不同环节对完整交付的影响。',alternatives:['任务难度不同'],bounds:['仅限当前资料'],gaps:[],supports:[{evidenceId:selected.evidenceId}],refutes:[],searchHistory:[],titles:[1,2,3].map(n=>({text:`局部效率与整体结果${n}`,reason:'保留当前样本边界'})),lenses:['developer'],kind:'official_announcement',sourceAttribution:'原始资料自述',status:'accepted',decisionReason:'具有具体决策价值',editorial:{...handoff([ref]),findings:[{...handoff([ref]).findings[0],evidence:[{evidenceId:selected.evidenceId}]}]}};
+ const {editorial,...rest}=brief;
+ const draft=await t.research_create.execute({brief:{...rest,editorial:{version:'editorial-v2'}},idempotencyKey:'draft'},signal) as any;
+ expect(draft.saved).toBe(false);expect(draft.issues.some((i:any)=>i.path==='brief.editorial.findings')).toBe(true);expect(repo.list('brief').total).toBe(0);
+ const replay=await t.research_create.execute({brief:{...rest,editorial:{version:'editorial-v2'}},idempotencyKey:'draft'},signal) as any;expect(replay.draftId).toBe(draft.draftId);
+ const resumed=await t.research_create.execute({draftId:draft.draftId,expectedDraftRevision:draft.revision,brief:{editorial},idempotencyKey:'finish-draft'},signal) as any;expect(repo.get<any>('brief',resumed.id)?.data.thesis).toBe(brief.thesis);
  expect(t.research_create.schema.safeParse({brief,idempotencyKey:'create'}).success).toBe(true);
  const created=await t.research_create.execute({brief,idempotencyKey:'create'},signal) as any;expect(repo.get<any>('brief',created.id)!.data.supports).toEqual([ref]);
  const other=service.createProject('另一个作品','article','other');await expect(service.tools(other.conversation).research_create.execute({brief,idempotencyKey:'foreign'},signal)).rejects.toThrow('当前任务');
@@ -43,9 +48,20 @@ test('media plan does no generation, derives inputs, and stale plans cannot subm
  expect(repo.list('job').total).toBe(0);service.saveArticle(project.id,'更新标题',project.data.body,project.revision);
  await expect(t.image_submit.execute({planId:plan.planId,itemId:'cover'},signal)).rejects.toThrow('过期');expect(repo.list('job').total).toBe(0);
 }finally{await f.close();}});
+test('same content revision does not make a changed visual specification safe for an old plan',async()=>{const f=await fixture();try{
+ const {service,repo}=f,p=service.createProject('媒体句柄恢复','article','p');service.saveArticle(p.project.id,p.project.data.title,'局部提速不能代表整体结果。',1);seedEditorial(service,p.project.id);
+ const t=service.tools(p.conversation),project=repo.get<any>('project',p.project.id)!;
+ repo.put('visual_spec',p.project.id,{purpose:'说明流程约束',style:'清晰的信息图',bounds:[],contentRevision:project.revision,stale:false},0);
+ const plan=await t.media_prepare.execute({images:[{id:'cover',preset:'cover_landscape',prompt:'用清晰的对比说明局部与整体流程差异'}],sceneIds:[]},signal) as any;
+ const visual=repo.get<any>('visual_spec',p.project.id)!;repo.put('visual_spec',p.project.id,{...visual.data,style:'完全不同的视觉风格'},visual.revision);
+ await expect(t.image_submit.execute({planId:plan.planId,itemId:'cover'},signal)).rejects.toThrow('过期');
+ expect(repo.list('job').total).toBe(0);
+ }finally{await f.close();}});
 test('delta review inheritance is conservative and invalidated by body, evidence or policy changes',()=>{
  const current:any={title:'原题',body:'完整论点',shortTitle:'短题',contentHash:'a',evidenceHash:'e'};const report={id:'r',reviewPolicy:REVIEW_POLICY,contextHash:'same',coverage:{text:true},status:'failed'};
  expect(reviewPlan({...current,shortTitle:'新短题'},current,report,'same').mode).toBe('delta');
+ expect(reviewPlan({...current,title:'新标题'},current,report,'same').mode).toBe('delta');
+ expect(reviewPlan(current,current,report,'same').mode).toBe('delta');
  expect(reviewPlan({...current,body:'新的论点'},current,report,'same').mode).toBe('full');
  expect(reviewPlan({...current,evidenceHash:'new'},current,report,'same').mode).toBe('full');
  expect(reviewPlan({...current,shortTitle:'新短题'},current,report,'changed').mode).toBe('full');

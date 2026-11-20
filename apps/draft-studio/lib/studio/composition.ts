@@ -38,7 +38,7 @@ export function validateComposition(repo: StudioRepository, projectId: string, c
   const use = (id: string, mime: "image/" | "video/", orientation?: "portrait" | "landscape", cover = false) => {
     const asset = repo.get<{ ownerType: string; ownerId: string; sourceRevision?: number; stale: boolean; mime: string; role: string; width?: number; height?: number }>("asset", id)?.data;
     const reason = !asset ? "素材未登记，不能使用任务ID或猜测ID" : asset.ownerType !== "project" || asset.ownerId !== projectId ? "素材不属于本作品" : asset.stale ? "素材已失效" : asset.sourceRevision !== contentRevision ? `素材属于内容版本 ${asset.sourceRevision ?? "未知"}，当前为 ${contentRevision}` : !asset.mime.startsWith(mime) ? `素材类型需要 ${mime}` : cover && asset.role !== "cover" ? "封面须使用 role=cover 的素材" : undefined;
-    if (reason) throw new StudioError("COMPOSITION_ASSET_INVALID", `素材 ${id}：${reason}。先用 asset_list 获取当前有效素材及准确ID，再修正这一项；不要原样重试或重做其余有效素材。`, 422);
+    if (reason) throw new StudioError("COMPOSITION_ASSET_INVALID", `素材 ${id}：${reason}。先用 asset_list 获取当前有效素材及准确ID，再修正这一项；旧图片须实际查看并核对，相符时用 image_reuse 创建当前版本引用后绑定。不要原样重试或重做其余有效素材。`, 422);
     if (!asset) return;
     if (orientation) {
       if (!asset.width || !asset.height) throw new StudioError("COMPOSITION_GEOMETRY_UNKNOWN", "素材缺少实际尺寸，不能猜测横竖方向。请使用已登记尺寸的素材。", 422);

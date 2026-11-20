@@ -58,7 +58,7 @@ export default function HarnessComposer(props: Props) {
     return null;
   };
   const renderSlot = (name: string) => {
-    if (name === "conversation.input.attachments") return !!props.attachments.length && <div className="ds-attachment-chips">{props.attachments.map(value => <button type="button" key={value.attachment.attachmentId} onClick={() => props.onRemove(value.attachment.attachmentId)} aria-label={`移除附件 ${value.attachment.name ?? "附件"}`}>{value.attachment.name ?? "附件"}<X size={12}/></button>)}</div>;
+    if (name === "conversation.input.attachments") return !!props.attachments.length && <div className="ds-attachment-chips">{props.attachments.map(value => <div className="ds-attachment-item" key={value.attachment.attachmentId}>{value.type === "image" ? <img src={`/api/studio${props.base.split("?")[0]}/attachments/image/${encodeURIComponent(value.attachment.attachmentId)}${props.base.includes("?") ? `?${props.base.split("?")[1]}` : ""}`} alt={value.attachment.name || "已粘贴图片"}/> : <span>{value.attachment.name ?? "附件"}</span>}<button type="button" onClick={() => props.onRemove(value.attachment.attachmentId)} aria-label={`移除附件 ${value.attachment.name ?? "图片"}`} title="移除附件"><X size={12}/></button></div>)}</div>;
     if (name === "conversation.input.left") return <><input ref={picker} type="file" hidden aria-label="上传附件" onChange={event => { const file = event.target.files?.[0]; if (file) void props.onUpload(file); event.target.value = ""; }}/>{props.uploading && <LoaderCircle className="ds-spin" size={16}/>}</>;
     if (name === "conversation.input.right") return <HarnessContext pressure={props.pressure} running={props.running} compacting={props.compacting} refreshError={props.contextError} onCompact={props.onCompact}/>;
     return null;

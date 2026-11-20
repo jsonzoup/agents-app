@@ -9,6 +9,21 @@ mock.module("../app/studio/Conversation", () => ({ default: ({ ownerId, readOnly
 const { render, fireEvent, waitFor, cleanup, within } = await import("@testing-library/react");
 const { default: SourceSettings } = await import("../app/studio/SourceSettings");
 
+test('AIHot displays six real category checks with original links and rechecks without full-text validation controls',async()=>{
+ const old=globalThis.fetch,calls:string[]=[];
+ const ids=['tip','ai-products','industry','paper','ai-models','opinion'];
+ const connection={status:'connected',checkedAt:'2026-11-11T16:58:20Z',categories:ids.map(category=>({category,status:'passed',count:3,sample:{title:`样本 ${category}`,url:`https://aihot.news/items/${category}`,originalUrl:`https://example.com/${category}`,source:'原作者'}}))};
+ globalThis.fetch=(async(url:string,init?:RequestInit)=>{calls.push(url);if(url.includes('source-feeds?'))return Response.json({items:[{id:'aihot',revision:3,data:{title:'AIHot',status:'connected',url:'https://aihot.news/',enabled:false},connection}],total:1});return Response.json({token:'fixture',items:[],counts:[],...connection});}) as typeof fetch;
+ const view=render(<SourceSettings/>);
+ try{
+  await view.findByRole('heading',{name:'AIHot · AI 动态'});
+  expect(view.getAllByText('实测可用')).toHaveLength(6);expect(view.getAllByText('查看原文 ↗')).toHaveLength(6);
+  expect(view.queryByRole('button',{name:'验证正文'})).toBeNull();expect(view.queryByRole('button',{name:'智能识别知识源'})).toBeNull();
+  fireEvent.click(view.getByRole('button',{name:'重新检测六类连接'}));
+  await waitFor(()=>expect(calls).toContain('/api/studio/source-feeds/aihot/check'));
+ }finally{cleanup();globalThis.fetch=old;}
+});
+
 test("every source including excluded has smart recognition; batch and record drawer keep source identity", async () => {
   const old = globalThis.fetch, calls: { url: string; input?: any }[] = [];
   const feeds = ["verified", "pending", "rejected"].map((status, index) => ({ id: `s${index}`, revision: 1, data: { title: `知识源 ${index}`, url: `https://example.com/${index}`, status, enabled: status === "verified" }, recognition: index === 0 ? { id: "r1", data: { runId: "r1", status: "completed", summary: "已建立规则" } } : undefined }));

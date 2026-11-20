@@ -3,6 +3,7 @@ import { StudioError, type StudioRepository } from "./repository";
 import type { StudioArtifacts } from "./artifacts";
 import type { AssetCategory, AssetCollection } from "./asset-categories";
 import type { SavedComposition } from "./composition";
+import { defaultChannelFooters, wechatArticleBody, type ChannelFooters } from "./wechat-footer";
 
 const exportFolders: Record<AssetCategory, string> = {
   cards: "图文素材/贴图", rich_article: "图文素材/图文",
@@ -34,6 +35,7 @@ export async function exportProjectAssets(repo: StudioRepository, artifacts: Stu
   const project = repo.get("project", id);
   if (!project) throw new StudioError("NOT_FOUND", "作品不存在。", 404);
   const composition = repo.get<SavedComposition>("composition", id), compositionRevision = composition?.revision;
+  const footerSettings = repo.get<ChannelFooters>("channel_footers", "default");
   const layout = composition?.data.contentRevision === project.revision && !composition.data.stale ? composition.data.value : undefined;
   const cardOrder = layout?.cards ?? [];
   const articleOrder = [...(layout?.richArticle ?? [])].sort((a,b) => a.afterParagraph - b.afterParagraph);
@@ -48,6 +50,11 @@ export async function exportProjectAssets(repo: StudioRepository, artifacts: Stu
   });
   if (!records.length) throw new StudioError("NO_ASSETS", "当前版本还没有素材，历史版本不会混入导出包。", 422);
   const zip = new JSZip(), manifest = [];
+  if ((!collection || collection === "article") && typeof project.data.body === "string" && project.data.body.trim()) {
+    const footers = footerSettings?.data ?? defaultChannelFooters;
+    zip.file("图文素材/公众号正文.md", `# ${project.data.title}\n\n${wechatArticleBody(project.data.body, footers.wechat)}\n`);
+    zip.file("图文素材/头条正文.md", `# ${project.data.title}\n\n${wechatArticleBody(project.data.body, footers.toutiao)}\n`);
+  }
   const unplaced = new Map<AssetCategory, number>();
   const usedNames = new Set<string>();
   // Stable fallback for assets not yet placed in the composition; never claim
@@ -86,7 +93,7 @@ export async function exportProjectAssets(repo: StudioRepository, artifacts: Stu
   }
   // Source data may change while IO is pending; never deliver a mixed snapshot.
   repo.assertActive("project", id);
-  if (repo.get("project", id)?.revision !== project.revision || repo.get("composition", id)?.revision !== compositionRevision || records.some(entry => repo.get("asset", entry.id)?.revision !== entry.revision)) throw new StudioError("VERSION_CONFLICT", "导出期间内容或素材已更新，请重新导出当前版本。", 409);
+  if (repo.get("project", id)?.revision !== project.revision || repo.get("composition", id)?.revision !== compositionRevision || repo.get("channel_footers", "default")?.revision !== footerSettings?.revision || records.some(entry => repo.get("asset", entry.id)?.revision !== entry.revision)) throw new StudioError("VERSION_CONFLICT", "导出期间内容、渠道结尾或素材已更新，请重新导出当前版本。", 409);
   manifest.sort((a,b)=>a.type.localeCompare(b.type) || (a.sequence ?? Number.MAX_SAFE_INTEGER) - (b.sequence ?? Number.MAX_SAFE_INTEGER) || a.path.localeCompare(b.path));
   zip.file("素材清单.json", JSON.stringify({ projectId: id, title: project.data.title, contentRevision: project.revision, assets: manifest }, null, 2));
   return { bytes: await zip.generateAsync({ type: "nodebuffer", streamFiles: true }), revision: project.revision, filename: assetArchiveFilename(project.data.title, collection) };

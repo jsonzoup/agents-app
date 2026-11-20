@@ -27,6 +27,7 @@ export class StudioAttachments extends AttachmentStore {
   async validateImage(input: SaveImageAttachment) { await this.decode(input); }
   async saveImage(input: SaveImageAttachment): Promise<ImageAttachmentRef> {
     const { data, info } = await this.decode(input), id = digest(data);
+    if (data.length > this.imageLimits.maxImageBytes) throw new AttachmentError("标准化后的图片超过8MB，请裁剪后上传。", "IMAGE_TOO_LARGE");
     const asset = await this.artifacts.save({ ownerType: "research", ownerId: "uploaded-attachments", bytes: data, extension: "png", mime: "image/png", role: "user_attachment", title: this.displayName(input.name), area: "archive", idempotencyKey: `image:${id}` });
     if (!this.repo.get("native_attachment", `image:${id}`)) this.repo.put("native_attachment", `image:${id}`, { assetId: asset.id }, 0);
     return { attachmentId: AttachmentId(id), mediaType: "image/png", width: info.width, height: info.height, bytes: data.length, name: this.displayName(input.name) };

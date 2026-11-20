@@ -12,6 +12,14 @@ export function toolDependencyFingerprint(repo:StudioRepository,c:Conversation){
 }
 export class StudioExecutionBudget {
   constructor(readonly repo: StudioRepository) {}
+  /** Only durable admission of a new human message may renew an active round. */
+  restart(c: Conversation) {
+    const old=this.repo.get<ExecutionBudget>('execution_budget',c.id);
+    const previousStart=old?Date.parse(old.data.startedAt):0;
+    const now=Math.max(Date.now(),Number.isFinite(previousStart)?previousStart+1:0);
+    this.settle(c,'new_user_round');
+    return this.start(c,now);
+  }
   start(c: Conversation, now = Date.now()) {
     const old=this.repo.get<ExecutionBudget>('execution_budget',c.id);
     if(old?.data.status==='active') { this.status(c); return this.repo.get<ExecutionBudget>('execution_budget',c.id)!; }
@@ -28,8 +36,8 @@ export class StudioExecutionBudget {
   }
   guidance(c: Conversation) {
     const b=this.status(c); if(!b)return '';
-    const now=Date.now(),elapsed=Math.max(0,now-Date.parse(b.startedAt)),remaining=Math.max(0,Date.parse(b.deadline)-now);
-    return `执行目标：尽量10分钟内完成用户要求的全部成果，30分钟为硬时限。本轮已用${Math.ceil(elapsed/60000)}分钟，最长剩余${Math.ceil(remaining/60000)}分钟；已调用${b.requests}次模型，累计输入${b.inputTokens}、输出${b.outputTokens} token（含审校与压缩，仅统计，不作为停止阈值）。${now>=Date.parse(b.softDeadline)?'现在进入交付收尾：不扩大任务范围，优先完成当前任务的审校、针对性修复和本地交付；必须补齐的事实缺口仍可联网核实。未完成必需项就继续处理，不能为了10分钟目标提前宣布成功或放弃。研究完成后research_finish。':'按最短完整交付路径执行，尽快形成首个可审校成果，再完成所需修复和用户指定的其余输出。独立操作批量并行，复用证据和稳定素材，不遍历无关信源。'}质量与实际成果决定完成，不用取消、保留草稿或耗尽时间冒充成功。`;
+    const now=Date.now();
+    return `执行目标：尽量10分钟内完成用户要求的全部成果，30分钟为硬时限。累计 token 和调用次数仅统计，不作为停止阈值。${now>=Date.parse(b.softDeadline)?'现在进入交付收尾：不扩大任务范围，优先完成当前任务的审校、针对性修复和本地交付；必须补齐的事实缺口仍可联网核实。未完成必需项就继续处理，不能为了10分钟目标提前宣布成功或放弃。研究完成后research_finish。':'按最短完整交付路径执行，尽快形成首个可审校成果，再完成所需修复和用户指定的其余输出。独立操作批量并行，复用证据和稳定素材，不遍历无关信源。'}质量与实际成果决定完成，不用取消、保留草稿或耗尽时间冒充成功。`;
   }
   settle(c: Conversation,reason:string) { const old=this.repo.get<ExecutionBudget>('execution_budget',c.id);if(old?.data.status==='active') this.repo.put('execution_budget',c.id,{...old.data,status:'settled',reason},old.revision); }
   reserve(c: Conversation,inputEstimate:number,outputCap:number) {

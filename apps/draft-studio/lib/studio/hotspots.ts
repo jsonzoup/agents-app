@@ -3,12 +3,15 @@ import { z } from "zod";
 import { XMLParser } from "fast-xml-parser";
 import { StudioRepository, StudioError, type Conversation, type RecordEntry } from "./repository";
 import { canonicalUrl, digest, type DocumentVersion, type archiveDocument } from "./domain";
-import { nextDailyOccurrence } from "./schedule-time";
+import { nextDailyOccurrence, validTimeZone } from "./schedule-time";
 import { publicFetch, type SourceFeed } from "./sources";
 import { addSource } from "./source-management";
 
-export const hotspotSettingsSchema = z.object({ direction: z.string().trim().max(300).default(""), enabled: z.boolean(), times: z.array(z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/)).min(1).max(8).transform(v => [...new Set(v)].sort()), promotionThreshold: z.number().int().min(3).max(100).default(10) }).strict();
-export type HotspotSettings = z.infer<typeof hotspotSettingsSchema> & { title: string; timeZone: string; nextAt: string; lastRunId?: string; lastAt?: string };
+import { defaultHotspotDirection } from "./hotspot-defaults";
+export const hotspotSettingsSchema = z.object({ direction: z.string().trim().min(1, "请填写关注方向").max(300).default(defaultHotspotDirection), enabled: z.boolean(), mode: z.enum(["daily", "interval"]).default("daily"), intervalHours: z.number().min(1).max(8760).optional(), times: z.array(z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/)).min(1).max(24).transform(v => [...new Set(v)].sort()).optional(), timeZone: z.string().trim().min(1).max(100).refine(validTimeZone, "请选择有效时区").default("Asia/Shanghai"), promotionThreshold: z.number().int().min(3).max(100).default(10) }).strict().superRefine((value, ctx) => { if (value.mode === "daily" && !value.times?.length) ctx.addIssue({ code: "custom", path: ["times"], message: "至少设置一个时间点。" }); if (value.mode === "interval" && value.intervalHours === undefined) ctx.addIssue({ code: "custom", path: ["intervalHours"], message: "请设置间隔。" }); });
+export type HotspotSettings = z.infer<typeof hotspotSettingsSchema> & { title: string; nextAt: string; lastRunId?: string; lastAt?: string };
+const hotspotTiming = (value: Pick<HotspotSettings, "mode" | "times" | "timeZone" | "intervalHours">) => value.mode === "interval" ? JSON.stringify(["interval", value.intervalHours]) : JSON.stringify(["daily", value.timeZone || "Asia/Shanghai", value.times]);
+const hotspotNext = (value: Pick<HotspotSettings, "mode" | "times" | "timeZone" | "intervalHours">, now: number) => new Date(value.mode === "interval" ? now + value.intervalHours! * 3600000 : nextDailyOccurrence(value.times!, value.timeZone || "Asia/Shanghai", now)).toISOString();
 export type HotLead = { id: string; title: string; url: string; board: string; rank: number; points?: number; comments?: number; publishedAt?: string; observedAt: string };
 export type HotTopic = { id: string; title: string; keywords: string[]; reason: string; leadIds: string[] };
 export const hotTopicsSchema = z.array(z.object({ id: z.string().regex(/^[a-z0-9-]{1,64}$/), title: z.string().min(4).max(200), keywords: z.array(z.string().min(1).max(80)).min(1).max(8), reason: z.string().min(10).max(1200), leadIds: z.array(z.string()).min(1).max(20) }).strict()).min(1).max(5);
@@ -21,6 +24,7 @@ export async function collectHotBoards(signal: AbortSignal, get = publicFetch) {
   const leads: HotLead[] = [], errors: { board: string; reason: string }[] = [];
   const observedAt = new Date().toISOString();
   const sources = [
+    { name: "AIHot 热点 Top 10", url: "https://aihot.news/api/v1/hot-topics", kind: "aihot" },
     { name: "Hacker News 首页", url: "https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=50", kind: "hn" },
     { name: "Google News AI（中文）", url: "https://news.google.com/rss/search?q=人工智能+OR+大模型+when:2d&hl=zh-CN&gl=CN&ceid=CN:zh-Hans", kind: "rss" },
     { name: "Google News AI（英文）", url: "https://news.google.com/rss/search?q=artificial+intelligence+when:2d&hl=en-US&gl=US&ceid=US:en", kind: "rss" },
@@ -28,7 +32,16 @@ export async function collectHotBoards(signal: AbortSignal, get = publicFetch) {
   const results = await Promise.allSettled(sources.map(async source => {
     const response = await get(source.url, AbortSignal.any([signal, AbortSignal.timeout(25000)]));
     const raw = response.bytes.toString("utf8"), items: HotLead[] = [];
-    if (source.kind === "hn") {
+    if (source.kind === "aihot") {
+      const data = JSON.parse(raw) as { items?: { title: string; rank: number; links?: { story?: string; aihot?: string } }[] };
+      for (const item of (data.items ?? []).slice(0, 10)) {
+        try {
+          const url = publicLink(item.links?.story ?? item.links?.aihot ?? "");
+          if (!item.title || !Number.isInteger(item.rank) || item.rank < 1 || item.rank > 10 || new URL(url).hostname !== 'aihot.news') continue;
+          items.push({ id: digest([source.name, url]), board: source.name, title: item.title, url, rank: item.rank, observedAt });
+        } catch {}
+      }
+    } else if (source.kind === "hn") {
       const hits = (JSON.parse(raw).hits ?? []) as { title?: string; url?: string; points?: number; num_comments?: number; created_at?: string }[];
       hits.forEach((hit, index) => { if (hit.title && hit.url && ai.test(hit.title)) { try { const url = publicLink(hit.url); items.push({ id: digest([source.name, url]), board: source.name, rank: index + 1, title: hit.title, url, points: hit.points, comments: hit.num_comments, publishedAt: hit.created_at, observedAt }); } catch {} } });
     } else {
@@ -43,7 +56,7 @@ export async function collectHotBoards(signal: AbortSignal, get = publicFetch) {
   }));
   signal.throwIfAborted();
   results.forEach((result, index) => { if (result.status === "fulfilled") leads.push(...result.value); else errors.push({ board: sources[index].name, reason: String(result.reason?.message ?? "读取失败").slice(0, 300) }); });
-  return { leads, errors, observedAt, scope: "HN 首页讨论信号与 Google News 两日新闻聚合；不是全网热度榜，新闻排序不等于搜索量。" };
+  return { leads, errors, observedAt, scope: "AIHot Top10事件名次、HN首页讨论与Google News两日新闻聚合；各榜口径不同，不提供统一热度或搜索量。" };
 }
 export class StudioHotspots {
   constructor(readonly repo: StudioRepository, private callbacks: {
@@ -52,11 +65,17 @@ export class StudioHotspots {
     store: (doc: DocumentVersion) => Promise<RecordEntry<DocumentVersion>>;
     recognize: (ids: string[], key: string) => unknown;
   }) {}
-  settings(now = Date.now()) { return this.repo.get<HotspotSettings>("hotspot_schedule", "default") ?? this.save({ enabled: true, times: ["08:00", "18:00"], promotionThreshold: 10 }, 0, now); }
+  settings(now = Date.now()) {
+    const old = this.repo.get<HotspotSettings>("hotspot_schedule", "default");
+    if (!old) return this.save({ enabled: true, times: ["08:00", "18:00"], promotionThreshold: 10 }, 0, now);
+    // Older releases stored a blank direction to mean global AI coverage.
+    if (!old.data.direction?.trim()) return this.repo.put<HotspotSettings>("hotspot_schedule", "default", { ...old.data, direction: defaultHotspotDirection }, old.revision);
+    return old;
+  }
   save(raw: unknown, revision: number, now = Date.now(), id = "default") {
     const old = this.repo.get<HotspotSettings>("hotspot_schedule", id);
-    const value = hotspotSettingsSchema.parse({ direction: old?.data.direction ?? "", ...(raw as object) });
-    return this.repo.put<HotspotSettings>("hotspot_schedule", id, { ...value, title: value.direction || "AI 热点嗅探", timeZone: "Asia/Shanghai", nextAt: old?.data.enabled && value.enabled && digest(old.data.times) === digest(value.times) ? old.data.nextAt : new Date(nextDailyOccurrence(value.times, "Asia/Shanghai", now)).toISOString(), lastAt: old?.data.lastAt, lastRunId: old?.data.lastRunId }, revision);
+    const value = hotspotSettingsSchema.parse({ direction: old?.data.direction?.trim() || defaultHotspotDirection, ...(raw as object) });
+    return this.repo.put<HotspotSettings>("hotspot_schedule", id, { ...value, title: id === "default" ? "AI 热点嗅探" : value.direction, nextAt: old?.data.enabled && value.enabled && hotspotTiming(old.data) === hotspotTiming(value) ? old.data.nextAt : hotspotNext(value, now), lastAt: old?.data.lastAt, lastRunId: old?.data.lastRunId }, revision);
   }
   run(key: string, now = Date.now(), id = "default") {
     return this.repo.once(id === "default" ? "hotspot-run" : `hotspot-run:${id}`, key, key, () => this.repo.transaction(() => {
@@ -81,7 +100,7 @@ export class StudioHotspots {
       const s = this.repo.get<HotspotSettings>("hotspot_schedule", id)!;
       if (!s.data.enabled || Date.parse(s.data.nextAt) > now) return undefined;
       const target = this.run(`scheduled:${s.data.nextAt}`, now, id), latest = this.repo.get<HotspotSettings>("hotspot_schedule", id)!;
-      this.repo.put("hotspot_schedule", id, { ...latest.data, nextAt: new Date(nextDailyOccurrence(latest.data.times, "Asia/Shanghai", now)).toISOString() }, latest.revision);
+      this.repo.put("hotspot_schedule", id, { ...latest.data, nextAt: hotspotNext(latest.data, now) }, latest.revision);
       return target.run.id;
     })).filter(Boolean);
     return ids[0];

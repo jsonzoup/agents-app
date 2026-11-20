@@ -18,8 +18,26 @@ const creationStarters = [
 ];
 
 import type { Question } from "../../lib/dsh-ui/HarnessQuestion";
+async function fitClipboardImage(file: File): Promise<File> {
+  if (!file.type.startsWith("image/") || file.size <= 8 * 1024 * 1024) return file;
+  const bitmap = await createImageBitmap(file);
+  try {
+    for (const edge of [2048, 1600, 1200, 900, 640]) {
+      const scale = Math.min(1, edge / Math.max(bitmap.width, bitmap.height));
+      const canvas = document.createElement("canvas"); canvas.width = Math.max(1, Math.round(bitmap.width * scale)); canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      const ctx = canvas.getContext("2d"); if (!ctx) throw new Error("无法处理图片。");
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height); ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      for (const quality of [0.88, 0.72, 0.55]) {
+        const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, "image/jpeg", quality));
+        if (blob && blob.size <= 8 * 1024 * 1024) return new File([blob], `${file.name.replace(/\.[^.]+$/, "") || "粘贴图片"}.jpg`, { type: "image/jpeg" });
+      }
+    }
+    throw new Error("图片压缩后仍超过 8MB，请裁剪后重试。");
+  } finally { bitmap.close(); }
+}
 export default function Conversation({ ownerType, ownerId, initialText = "", readOnly = false }: { ownerType: "project" | "research"; ownerId: string; initialText?: string; readOnly?: boolean }) {
   const [sessionId,setSessionId]=useState<string>(), [sessions,setSessions]=useState<{id:string;title?:string;createdAt:string;archived:boolean}[]>([]), [sessionError,setSessionError]=useState(""),[sessionBusy,setSessionBusy]=useState(false);
+  const [researchRoundId,setResearchRoundId]=useState("");
   const sessionOperation=useRef(false);
   const sessionRoot=`/projects/${ownerId}/chat-sessions`;
   const refreshSessions=async()=>{if(ownerType!=="project")return;const data=await studioRequest<{items:typeof sessions;activeId:string}>(sessionRoot);setSessions(data.items??[]);};
@@ -34,10 +52,11 @@ export default function Conversation({ ownerType, ownerId, initialText = "", rea
   const [loading, setLoading] = useState(true), [loadError, setLoadError] = useState("");
   const [attachments, setAttachments] = useState<{ type: "image" | "file"; attachment: { attachmentId: string; name?: string; bytes: number } }[]>([]), [uploading, setUploading] = useState(false);
   async function upload(file: File) {
-    if (file.size > 512 * 1024) { setError("附件暂支持 512KB 以内，请压缩图片或提供公开资料链接。"); return; }
     if (attachments.length >= 4) { setError("每条消息最多 4 个附件。"); return; }
     setUploading(true);
     try {
+      file = await fitClipboardImage(file);
+      if (file.size > (file.type.startsWith("image/") ? 8 * 1024 * 1024 : 512 * 1024)) throw new Error("图片支持8MB以内，文本附件支持512KB以内。");
       const data = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",")[1]); reader.onerror = () => reject(new Error("附件读取失败。")); reader.readAsDataURL(file); });
       const result = await post<(typeof attachments)[number]>(endpoint("/attachments"), { type: file.type.startsWith("image/") ? "image" : "file", mediaType: file.type, name: file.name, data }); setAttachments(old => [...old, result]); setError("");
     } catch (error) { setError((error as Error).message); } finally { setUploading(false); }
@@ -120,7 +139,9 @@ export default function Conversation({ ownerType, ownerId, initialText = "", rea
   async function switchSession(id:string){try{if(!sessions.find(item=>item.id===id)?.archived)await post(`${sessionRoot}/${id}/select`,{});setSessionId(id);setSessionError('');}catch(e){setSessionError((e as Error).message);}}
   const archived=sessions.find(item=>item.id===sessionId)?.archived??false;
   const budget=(capability as {budget?:{inputTokens:number;outputTokens:number;reservedTokens:number;startedAt:string;deadline:string}}|undefined)?.budget;
+  if (researchRoundId) return <Conversation key={researchRoundId} ownerType="research" ownerId={researchRoundId}/>;
   return <section className="ds-conversation" aria-label="小墨对话"><header><div><span className="ds-avatar">墨</span><div className="ds-chat-identity"><strong>小墨</strong><small>{questions.length ? "等待关键决策" : running ? "正在工作 · 进度自动保存" : status === "正在重连，记录已保存" ? status : "记录已保存"}{goal ? ` · 目标${({ active: "进行中", paused: "已暂停", blocked: "遇到阻塞", complete: "已完成" } as Record<string, string>)[goal.goal.phase] ?? "模式"}` : ""}</small></div></div><button className="ds-icon-button" aria-label="查看小墨能力" aria-expanded={showCapabilities} onClick={() => setShowCapabilities(old => !old)}><Sparkles size={17}/></button></header>
+    {ownerType === "research" && !readOnly && <div className="ds-session-toolbar"><button type="button" disabled={running || sessionBusy} onClick={async () => { setSessionBusy(true); try { const result = await post<{run:{id:string}}>(`/research/runs/${encodeURIComponent(ownerId)}/reopen`, { idempotencyKey: crypto.randomUUID() }); setResearchRoundId(result.run.id); setSessionError(""); } catch (error) { setSessionError((error as Error).message); } finally { setSessionBusy(false); } }}>新开一轮研究</button><small>复用本轮最新简报和依据，保留原研究记录</small></div>}
     {ownerType==="project"&&<div className="ds-session-toolbar">
       <select aria-label="选择对话" value={sessionId??""} onChange={event=>void switchSession(event.target.value)}><option value="" disabled>加载对话…</option>{sessions.map(item=><option key={item.id} value={item.id}>{item.title || "新对话"} {item.archived?"· 已归档":""}</option>)}</select>
       <button type="button" disabled={running||sessionBusy||!sessionId} onClick={()=>void newSession(false)}>新建对话</button><button type="button" disabled={running||sessionBusy||!sessionId} title="归档所选聊天并开启空白上下文，作品和素材保留" onClick={()=>void newSession(true)}>归档并新开</button>

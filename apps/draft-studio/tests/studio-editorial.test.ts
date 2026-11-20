@@ -7,7 +7,28 @@ import {StudioRepository} from '../lib/studio/repository';
 import {briefSchema,archiveDocument,topicGate,digest} from '../lib/studio/domain';
 import {creativeCardSchema,videoNarrativeSchema,feedbackSchema,editorialReviewSchema,EDITORIAL_VERSION} from '../lib/studio/editorial-contract';
 import {fixtureCard,handoff,narrative,seedEditorial,observations} from './fixtures/editorial';
+import {toolFailure} from '../lib/studio/tool-errors';
 const signal=new AbortController().signal;
+test('card errors identify every exact quote mismatch and permit corrected input without weakening the gate',async()=>{const f=await fixture();try{
+ const {service,repo}=f,{project,conversation}=service.createProject('逐字引文检查','article','exact-quotes');
+ service.saveArticle(project.id,project.data.title,'这次，承认是真的，调查是真的，其余的还在传闻区。',1,'agent',undefined,undefined,'这次，承认是真的，调查是真的，其余还在传闻区。');
+ const seeded=seedEditorial(service,project.id),tools=service.tools(conversation);
+ const card={...seeded.card,surfacePromises:[...seeded.card.surfacePromises.filter(p=>p.surface!=='shortBody'),{surface:'shortBody' as const,quote:seeded.project.data.shortBody!,promise:'说明核实范围与传闻之间的区别',fulfillmentQuote:seeded.project.data.shortBody!}]};
+ let failure:ReturnType<typeof toolFailure>|undefined;
+ try{service.validateCreativeCard(project.id,card);}catch(error){failure=toolFailure(error);}
+ expect(failure?.retryMode).toBe('correct_input');expect(failure?.retryable).toBe(false);
+ expect(failure?.issues).toContainEqual(expect.objectContaining({path:`surfacePromises.${card.surfacePromises.length-1}.fulfillmentQuote`,code:'PROMISE_NOT_FULFILLED',actual:seeded.project.data.shortBody}));
+ const corrected={...card,surfacePromises:card.surfacePromises.map(p=>({...p,fulfillmentQuote:seeded.project.data.body}))};
+ expect(service.validateCreativeCard(project.id,corrected)).toEqual(corrected);
+ const revision=repo.get('creative_brief',project.id)!.revision;
+ await tools.creative_brief_save.execute({value:corrected,expectedRevision:revision,expectedContentRevision:seeded.project.revision,idempotencyKey:'corrected'},signal);
+ expect(service.requireEditorial(project.id)).toEqual(corrected);
+ const savedCard=repo.get('creative_brief',project.id)!;
+ repo.put('creative_brief',project.id,{...savedCard.data,invalidatedBy:seeded.project.revision-1},savedCard.revision);
+ expect(service.requireEditorial(project.id)).toEqual(corrected);
+ const multiple={...corrected,selectedTitle:corrected.titlePromises[1].text,emotionalMovement:[{quote:'不在正文中的句子',feeling:'有所反思',reason:'读者需要知道判断的范围'}]};
+ try{service.validateCreativeCard(project.id,multiple);throw new Error('must reject');}catch(error){expect(toolFailure(error).issues.map(i=>i.path)).toEqual(['selectedTitle','emotionalMovement.0.quote']);}
+}finally{await f.close();}});
 async function fixture(){const home=await mkdtemp(path.join(tmpdir(),'studio-editorial-v2-'));const repo=new StudioRepository(path.join(home,'db.sqlite'));const service=new StudioService(home,repo);return{home,repo,service,async close(){await service.close();repo.close();await rm(home,{recursive:true,force:true});}};}
 test('new contract rejects old cards, scripts, missing observations and fabricated firsthand identity; calm prose is valid',()=>{
  expect(creativeCardSchema.safeParse({thesis:'old'}).success).toBe(false);
@@ -21,7 +42,7 @@ test('new contract rejects old cards, scripts, missing observations and fabricat
 });
 test('research refuses old brief and unsupported handoff references without converting stored history',async()=>{const f=await fixture();try{
  const {service,repo}=f,{conversation}=service.createResearch('解释具体变化的原因','r'),tools=service.tools(conversation);
- await expect(tools.research_create.execute({brief:{question:'旧研究问题为何无效'},idempotencyKey:'old'},signal)).rejects.toThrow('brief');
+ const incomplete=await tools.research_create.execute({brief:{question:'旧研究问题为何无效'},idempotencyKey:'old'},signal) as any;expect(incomplete.saved).toBe(false);expect(incomplete.issues.length).toBeGreaterThan(0);
  expect(repo.list('brief').total).toBe(0);
  const docs=['a','b'].map((id,i)=>archiveDocument(repo,{url:`https://${id}.example/report`,title:'原始研究',publisher:id,text:`独立资料${i}说明局部效率不代表整体交付。`}));
  const refs=docs.map(d=>({documentId:d.data.documentId,documentVersion:1,paragraphId:d.data.paragraphs[0].id,quote:d.data.text}));

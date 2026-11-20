@@ -5,8 +5,18 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { StudioRepository } from "../lib/studio/repository";
 import { StudioService } from "../lib/studio/service";
-import { archiveDocument, digest, briefSchema, type ResearchBrief } from "../lib/studio/domain";
+import { archiveDocument, digest, briefSchema, validateEvidence, type ResearchBrief } from "../lib/studio/domain";
 import { graphWorkspace } from "../lib/studio/graph";
+
+test("incorrect whitespace suggests only a unique exact original without accepting the altered quote", () => {
+  const text = "First line,\nsecond line. Other text.";
+  const doc = { paragraphs: [{ id: "p", text }] } as any;
+  const ref = { documentId: "d", documentVersion: 1, paragraphId: "p", quote: "First line, second line." };
+  expect(() => validateEvidence({} as any, ref, () => doc)).toThrow('First line,\\nsecond line.');
+  expect(validateEvidence({} as any, { ...ref, quote: "First line,\nsecond line." }, () => doc).quote).toBe("First line,\nsecond line.");
+  const repeated = { paragraphs: [{ id: "p", text: "First line,\nsecond line. First line,\nsecond line." }] } as any;
+  expect(() => validateEvidence({} as any, ref, () => repeated)).not.toThrow('找到唯一空白差异');
+});
 
 test("entity profiles preserve researched summaries and exact evidence, never substitute aliases or visual prompts", async () => {
   const home = await mkdtemp(path.join(tmpdir(), "draft-entity-profile-")), repo = new StudioRepository(path.join(home, "db.sqlite")), service = new StudioService(home, repo);

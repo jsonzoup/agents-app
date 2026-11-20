@@ -1,6 +1,12 @@
 import { chatEvent } from "./chat-transport";
 import type { StudioRepository } from "./repository";
 
+/** Only native attachment uploads need room for an 8MB image encoded as JSON. */
+export function studioRequestLimit(request: Request) {
+  const upload = request.method === 'POST' && /^\/(?:api\/studio\/)?(?:projects\/[^/]+\/conversations|research\/runs\/[^/]+\/conversation)\/attachments$/.test(new URL(request.url).pathname);
+  return (upload ? 12 : 1) * 1024 * 1024;
+}
+
 /** Count actual bytes, including chunked requests with no Content-Length. */
 export async function boundedRequest(request: Request, maximum = 1024 * 1024): Promise<Request | undefined> {
   if (!request.body) return request;

@@ -3,7 +3,7 @@ import type { DocumentVersion, EvidenceRef } from "./domain";
 import { StudioRepository } from "./repository";
 import type { KnowledgeBackend } from "./knowledge";
 import { matchedEntities } from "./knowledge-terms";
-import { validEntityEvidence } from "./entity-catalog";
+import { supportedEntitySummary, validEntityEvidence } from "./entity-catalog";
 // Keep the module lazy: a host that never used graph recall has no worker to
 // initialize or stop during shutdown.
 let loadedGraph: Promise<typeof import("../knowledge-graph")> | undefined;
@@ -14,7 +14,7 @@ export function graphWorkspace(repo: StudioRepository): Workspace {
     capturedAt: record.data.fetchedAt, eventDate: "", kind: "资料摘录", direction: "科研", excerpt: record.data.text, facts: "", interpretation: "", unknowns: "", verification: "已核对",
   }));
   const entities: KnowledgeEntity[] = [...repo.scan<{ name: string; aliases: string[]; summary?: string; type: string; evidence: EvidenceRef[] }>("knowledge_entity")].map(record => ({
-    id: record.id, name: record.data.name, type: record.data.type, summary: record.data.summary ?? "", aliases: record.data.aliases, sourceIds: [...new Set(validEntityEvidence(repo, record.data.evidence).map(ref => `${ref.documentId}:${ref.documentVersion}`))], updatedAt: record.updatedAt,
+    id: record.id, name: record.data.name, type: record.data.type, summary: supportedEntitySummary(repo, record.data), aliases: record.data.aliases, sourceIds: [...new Set(validEntityEvidence(repo, record.data.evidence).map(ref => `${ref.documentId}:${ref.documentVersion}`))], updatedAt: record.updatedAt,
   })).filter(entity => entity.sourceIds.length > 0);
   const relations: KnowledgeRelation[] = [...repo.scan<{ fromId: string; toId: string; predicate: string; explanation: string; evidence: EvidenceRef[] }>("knowledge_relation")].map(record => ({
     id: record.id, fromId: record.data.fromId, toId: record.data.toId, label: `${record.data.predicate}：${record.data.explanation}`, sourceIds: [...new Set(validEntityEvidence(repo, record.data.evidence).map(ref => `${ref.documentId}:${ref.documentVersion}`))],

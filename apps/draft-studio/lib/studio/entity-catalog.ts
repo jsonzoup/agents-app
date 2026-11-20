@@ -13,13 +13,19 @@ export function entityCategory(raw: string): string {
   if (/术语|概念|技术|方法|框架|term|concept|framework|algorithm/.test(value)) return "AI 术语";
   return "其他";
 }
-export const entityIdentity = (name: string) => name.normalize("NFKC").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+// Punctuation and internal spaces may distinguish real entities (C++/C, X.AI/X AI).
+export const entityIdentity = (name: string) => name.normalize("NFKC").trim().toLocaleLowerCase().replace(/\s+/gu, " ");
 export type CatalogEntity = { name: string; aliases?: string[]; summary?: string; type: string; evidence?: EvidenceRef[] };
 export function validEntityEvidence(repo: StudioRepository, refs: EvidenceRef[] = []) {
   return refs.filter(ref => {
     if (!ref || repo.isDeleted("document", ref.documentId)) return false;
     try { validateEvidence(repo, ref); return true; } catch { return false; }
   });
+}
+/** Legacy summaries have no per-claim provenance; hide them if any cited source is lost. */
+export function supportedEntitySummary(repo: StudioRepository, entity: CatalogEntity) {
+  const refs = entity.evidence ?? [];
+  return entity.summary && refs.length > 0 && validEntityEvidence(repo, refs).length === refs.length ? entity.summary : "";
 }
 /** Mirrors Wiki name normalization without rewriting existing IDs or references. */
 export function entityCatalog(repo: StudioRepository) {

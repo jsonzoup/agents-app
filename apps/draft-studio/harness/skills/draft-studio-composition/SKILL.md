@@ -17,6 +17,8 @@ article_save 保存 title、shortTitle、shortBody、body。shortBody 是小红�
 
 贴图：适合小红书的顺序轮播，每张承担一个观点、对比、步骤或证据。简短、清楚、不虚构亲测，克制标签。实际调用 image_generate_submit，format=cards、role=illustration；默认1024x1536。完成后用composition_save.cards按顺序登记所有实际assetId，不以策划替代图片。
 
+视觉表达：文章与具体公司、知名人物或产品密切相关时，选择能帮助读者识别和理解主题的相关人物形象、公司标识或产品元素，而不是用泛化的科技图案替代。结合正文的真实关系和关键机制，可用明确可辨的隐喻、适度夸张或幽默构图吸引读者；视觉比喻应让人理解为插画，不伪造真实事件、人物言行、合作关系或新闻照片。人物和标识的细节不确定时不要凭空声称准确还原，可采用有辨识度的示意并如实说明。按内容需要使用，不要求每张都重复人物或标识，避免喧宾夺主、误导或脱离事实。
+
 封面：竖版1024x1536；横版由1536x1024生成后居中裁为约2.35:1，主体和文字放在中央约60%高度的安全区域；image_generate_submit.format为cover_portrait或cover_landscape且role=cover；用composition_save.coverPortrait/coverLandscape登记。封面文字来自短标题，不加工作台水印。
 
 视频：横版1920x1080（16:9），竖版1080x1920（9:16）。先统一口播与分镜，复用未改变的单幕语音。scene_save.value.orientation和video_render_submit.spec.orientation明确为landscape或portrait，场景代码按对应画幅构图，横竖场景独立保存。每个方向均须实际GPT Image封面作为首帧。生成可播放MP4、字幕及工程附件；用composition_save.videos.landscape/portrait保存assetId和coverAssetId。两方向不可互相覆盖或拿ZIP冒充成片。
@@ -25,4 +27,4 @@ composition_save采用局部更新，未指定字段保留。expectedRevision是
 
 独立审校、humanizer-zh与grill-with-docs、必要视觉检查和自动修复继续执行；预览不等于审校通过。真实听音未验证，不签发完整音画通过。文字可单独本地交付，媒体按检查覆盖标明状态，不能据此完成尚缺媒体的任务。以10分钟完成为目标，最多30分钟，优先复用、减少重复模型与媒体调用。
 
-头条文章头图使用 format=cover_toutiao、role=cover、size=1536x1024，中央裁成约2.36:1，登记 coverToutiao；头条列表缩略图按需使用 format=cover_toutiao_list，保留约3:2，登记 coverToutiaoList。公众号封面使用 cover_landscape，约900:383。各素材分别保存，按用户选择生成，避免不必要的付费调用。
+头条文章头图使用 format=cover_toutiao、role=cover、size=1536x1024，中央裁成约839:654，主体和文字留在中央安全区，登记 coverToutiao；头条列表缩略图按需使用 format=cover_toutiao_list，保留约3:2，登记 coverToutiaoList。公众号封面使用 cover_landscape，约900:383。各素材分别保存，按用户选择生成，避免不必要的付费调用。

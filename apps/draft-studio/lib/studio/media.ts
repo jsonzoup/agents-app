@@ -1,13 +1,15 @@
 import sharp from "sharp";
+import { resolveImageInputs, type ImageReferences, type ImageSource } from "./image-input";
 import { StudioError, StudioRepository, type StudioJob } from "./repository";
 import { StudioArtifacts } from "./artifacts";
 import { StudioSettings } from "./settings";
 import { publicFetch } from "./sources";
+import { retryPublicGet, PublicHttpError } from './public-network';
 import type { JobContext } from "./jobs";
 import { digest } from "./domain";
 import { requestVoice, downloadVoice, voiceCues, voiceSrt, type VoiceWord } from "../../server/video-voice";
 
-export type ImageInput = { projectId: string; sessionId: string; contentRevision: number; visualRevision?: number; prompt: string; role: "cover" | "illustration"; size: "1024x1024" | "1536x1024" | "1024x1536"; format?: "cards" | "rich_article" | "cover_portrait" | "cover_landscape" | "cover_toutiao" | "cover_toutiao_list" };
+export type ImageInput = ImageReferences & { projectId: string; sessionId: string; contentRevision: number; visualRevision?: number; referenceSources?: ImageSource[]; prompt: string; role: "cover" | "illustration"; size: "1024x1024" | "1536x1024" | "1024x1536"; format?: "cards" | "rich_article" | "cover_portrait" | "cover_landscape" | "cover_toutiao" | "cover_toutiao_list" };
 export type VoiceInput = { projectId: string; sessionId: string; contentRevision: number; scriptRevision?: number; narration: string; sceneId: string; voice: string; rate: number; operationId: string; reuseFromJobId?: string };
 type ImageResponse = { data?: { b64_json?: string; url?: string; task_id?: string; id?: string; status?: string }[] | { task_id?: string; id?: string; status?: string; result?: ImageResponse }; task_id?: string; id?: string; status?: string; result?: ImageResponse; output?: ImageResponse };
 function imageValue(result: ImageResponse): { b64_json?: string; url?: string } | undefined {
@@ -101,23 +103,66 @@ export class StudioMedia {
     if (!config.apiKey) throw new StudioError("IMAGE_NOT_CONFIGURED", "尚未配置图片服务。", 503);
     if (config.model !== "gpt-image-2") throw new StudioError("IMAGE_MODEL_REQUIRED", "封面和插图使用已配置的 GPT Image 2 服务。", 422);
     const endpoint = new URL(config.url);
-    const headers = { authorization: `Bearer ${config.apiKey}`, "content-type": "application/json" };
+    const headers = { authorization: `Bearer ${config.apiKey}` };
     let remoteId = context.remoteId, result: ImageResponse;
     const request = async (url: URL, init: RequestInit = {}) => {
-      const response = await fetch(url, { ...init, headers, redirect: "error", signal: AbortSignal.any([context.signal, AbortSignal.timeout(180_000)]) });
-      if (!response.ok) throw new StudioError("IMAGE_PROVIDER_FAILED", `图片服务返回 HTTP ${response.status}。`, 502);
+      const signal = AbortSignal.any([context.signal, AbortSignal.timeout(180_000)]);
+      const read = async () => {
+      let response: Response;
+      try { response = await fetch(url, { ...init, headers: { ...headers, ...(init.headers as Record<string,string> | undefined) }, redirect: "error", signal }); }
+      catch (error) {
+        context.signal.throwIfAborted();
+        // Never echo fetch messages: they can contain signed URLs or credentials.
+        const network = (error as {cause?:{code?:unknown}})?.cause?.code;
+        const hint = typeof network === 'string' && /^(?:E[A-Z_]+|UND_ERR_[A-Z_]+)$/.test(network) ? `（${network}）` : '';
+        const failure = new StudioError(signal.aborted ? 'IMAGE_PROVIDER_TIMEOUT' : 'IMAGE_PROVIDER_TRANSPORT', `图片服务${init.method === 'POST' ? '提交' : '查询'}${signal.aborted ? '超时' : `连接失败${hint}`}。${init.method === 'POST' ? '尚未取得任务编号，无法确认是否受理，不自动重新生成。' : '原任务编号已保留，可恢复查询，无需重新生成。'}`, 502);
+        // Retry only read-only task queries; a POST may already have been charged.
+        if (init.method !== 'POST') throw error;
+        throw failure;
+      }
+      if (!response.ok && init.method !== 'POST') { void response.body?.cancel().catch(() => undefined); throw new PublicHttpError(response.status, response.headers.get('retry-after') ?? undefined); }
+      if (!response.ok) { void response.body?.cancel().catch(() => undefined); throw new StudioError("IMAGE_PROVIDER_FAILED", `图片服务返回 HTTP ${response.status}。`, 502); }
       const reader = response.body?.getReader(); if (!reader) throw new StudioError("IMAGE_EMPTY", "图片服务返回空响应。", 422);
       const chunks: Uint8Array[] = []; let size = 0;
       try { while (true) { const item = await reader.read(); if (item.done) break; size += item.value.byteLength; if (size > 48 * 1024 * 1024) throw new StudioError("IMAGE_TOO_LARGE", "图片响应超过上限。", 422); chunks.push(item.value); } }
+      catch (error) { context.signal.throwIfAborted(); if (error instanceof StudioError) throw error; throw new StudioError('IMAGE_RESPONSE_INTERRUPTED', '图片服务响应读取中断；已保留任务编号或提交状态，不自动重新生成。', 502); }
       finally { await reader.cancel().catch(() => undefined); }
       const text = Buffer.concat(chunks).toString("utf8");
-      return JSON.parse(text) as ImageResponse;
+      let parsed: unknown;
+      try { parsed = JSON.parse(text); } catch { throw new StudioError('IMAGE_RESPONSE_INVALID', '图片服务返回的不是有效 JSON；未取得的任务编号不能猜测，不自动重复生成。', 502); }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new StudioError('IMAGE_RESPONSE_INVALID', '图片服务返回了无效结果，保留提交状态，不自动重复生成。', 502);
+      if ('error' in parsed) throw new StudioError('IMAGE_PROVIDER_REJECTED', '图片服务返回了错误结果，未获得可用图片；请核查服务端任务记录，不自动重复生成。', 502);
+      return parsed as ImageResponse;
+      };
+      try { return init.method === 'POST' ? await read() : await retryPublicGet(read, signal); }
+      catch (error) { context.signal.throwIfAborted(); if (error instanceof StudioError && !(error instanceof PublicHttpError)) throw error;
+        const network=(error as {cause?:{code?:unknown};code?:unknown})?.cause?.code ?? (error as {code?:unknown})?.code;
+        const hint=typeof network==='string'&&/^(?:E[A-Z_]+|UND_ERR_[A-Z_]+)$/.test(network)?`（${network}）`:'';
+        throw new StudioError('IMAGE_STATUS_FAILED', `图片任务状态查询失败${error instanceof PublicHttpError ? `（HTTP ${error.httpStatus}）` : hint}；已保留任务编号，可恢复查询，不会重新生成。`,502);
+      }
     };
     if (!remoteId) {
-      context.submitting();
-      result = await request(endpoint, { method: "POST", body: JSON.stringify({ model: config.model, prompt: ["cover_landscape", "cover_toutiao"].includes(input.format ?? "") ? `${input.prompt}
+      const row = this.repo.db.prepare("SELECT id FROM studio_conversations WHERE session_id=? AND owner_type='project' AND owner_id=?").get(input.sessionId, input.projectId) as {id:string}|undefined;
+      const hasReferences = Boolean(input.referenceImageId || input.referenceImageIds?.length || input.referenceAssetIds?.length);
+      if (hasReferences && !row) throw new StudioError('BAD_SESSION', '参考图缺少当前作品会话。', 422);
+      const references = row ? await resolveImageInputs(this.repo, this.artifacts, this.repo.conversationById(row.id)!, input) : [];
+      if (input.referenceSources && digest(references.map(image => image.source)) !== digest(input.referenceSources)) throw new StudioError('IMAGE_REFERENCE_CHANGED', '参考图与冻结计划不一致，未提交生成。', 409);
+      if (input.preserveLayout && !references.length) throw new StudioError('IMAGE_REFERENCE_REQUIRED', '局部编辑必须提供原图。', 422);
+      const prompt = input.preserveLayout ? `${input.prompt}\n\n第一张参考图是原图。严格保留原图的主体、元素、配色、字体风格、相对位置、边距和布局，仅修改用户明确指定的内容；不要新增、删除或移动其他元素，不重新设计。保持原画幅比例。` : input.format === "cover_toutiao" ? `${input.prompt}
 
-最终封面将从画面中央裁切为约 2.35:1 的宽幅，所有主体、文字和关键信息均置于中央约 60% 高度范围内，四周留白，避免裁掉。` : input.prompt, n: 1, size: input.size, output_format: "png", async: true }) });
+头条文章封面最终将从画面中央裁为约 839:654（宽高比约 1.28:1）。请将完整主体与文字放在原图中央，左右保留足够裁切余量，文字和主体不要贴近最终画面边缘。` : input.format === "cover_landscape" ? `${input.prompt}
+
+最终封面将从画面中央裁切为约 2.35:1 的宽幅。请在原始画面中央 40% 高度内完整放置所有文字、标志和主体，文字上下左右均留出充足空白；禁止在上下边缘放置文字、横幅或重要内容。裁切后的文字也不能紧贴边缘。` : input.prompt;
+      const target = new URL(endpoint);
+      if (references.length) {
+        target.pathname = target.pathname.replace(/\/generations\/?$/, '/edits');
+        if (!/\/images\/edits\/?$/.test(target.pathname)) throw new StudioError('IMAGE_EDIT_UNSUPPORTED', '无法确定标准图片编辑接口，未提交生成。', 422);
+      }
+      // RightAPI documents JSON data URLs on images/edits, including async jobs.
+      // Base64 stays in the outbound request, never in durable plans or logs.
+      context.signal.throwIfAborted();
+      context.submitting();
+      result = await request(target, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ model: config.model, prompt, n: 1, size: input.preserveLayout ? 'auto' : input.size, output_format: 'png', async: true, ...(references.length ? { image: references.map(image => `data:${image.mime};base64,${image.bytes.toString('base64')}`) } : {}) }) });
       const value = remoteValue(result); remoteId = result.task_id ?? value?.task_id ?? result.id ?? value?.id;
       // A completed synchronous response must also be durable before decoding.
       context.checkpoint({ response: result }, remoteId ?? "synchronous-response");
@@ -136,19 +181,32 @@ export class StudioMedia {
       if (!imageValue(result)) await new Promise<void>((resolve, reject) => { const abort = () => { clearTimeout(timer); reject(context.signal.reason); }; const timer = setTimeout(() => { context.signal.removeEventListener("abort", abort); resolve(); }, 1500); context.signal.addEventListener("abort", abort, { once: true }); });
     }
     const value = imageValue(result!)!;
-    const bytes = value.b64_json ? Buffer.from(value.b64_json, "base64") : (await publicFetch(value.url!, context.signal)).bytes;
-    const image = sharp(bytes, { limitInputPixels: 36_000_000 }), metadata = await image.metadata();
+    let bytes: Buffer;
+    try { bytes = value.b64_json ? Buffer.from(value.b64_json, "base64") : (await publicFetch(value.url!, context.signal)).bytes; }
+    catch (error) { context.signal.throwIfAborted(); const network=(error as {cause?:{code?:unknown};code?:unknown})?.cause?.code??(error as {code?:unknown})?.code; const hint=typeof network==='string'&&/^(?:E[A-Z_]+|UND_ERR_[A-Z_]+)$/.test(network)?`（${network}）`:''; throw new StudioError('IMAGE_DOWNLOAD_FAILED',`图片已在远端生成，但下载失败${error instanceof PublicHttpError?`（HTTP ${error.httpStatus}）`:hint}；原结果已保存，请恢复下载，不要重新生成。`,502); }
+    const image = sharp(bytes, { limitInputPixels: 36_000_000 });
+    let metadata: sharp.Metadata;
+    try { metadata = await image.metadata(); } catch { throw new StudioError('INVALID_IMAGE', '图片服务结果无法解码为有效图片，远端结果已保留，不能当作生成成功。',422); }
     if (!metadata.width || !metadata.height) throw new StudioError("INVALID_IMAGE", "图片没有有效尺寸。", 422);
-    // Landscape article covers use the wide account-feed crop; keep video composition separate.
-    const crop = ["cover_landscape", "cover_toutiao"].includes(input.format ?? "") && input.role === "cover" && metadata.width > metadata.height
-      ? { left: 0, top: Math.floor((metadata.height - Math.min(metadata.height, Math.round(metadata.width / 2.35))) / 2), width: metadata.width, height: Math.min(metadata.height, Math.round(metadata.width / 2.35)) } : undefined;
-    const source = crop ? await sharp(bytes, { limitInputPixels: 36_000_000 }).extract(crop).png().toBuffer() : bytes;
-    const sourceMetadata = crop ? await sharp(source).metadata() : metadata;
+    const ratio = input.preserveLayout ? undefined : input.format === "cover_landscape" ? 2.35 : input.format === "cover_toutiao" ? 839 / 654 : undefined;
+    let layoutOriginal: { width: number; height: number } | undefined;
+    if (input.preserveLayout) {
+      const row = this.repo.db.prepare('SELECT id FROM studio_conversations WHERE session_id=?').get(input.sessionId) as {id:string}|undefined;
+      if (!row) throw new StudioError('BAD_SESSION', '原图会话不存在。', 422);
+      const [original] = await resolveImageInputs(this.repo, this.artifacts, this.repo.conversationById(row.id)!, input);
+      if (!original || Math.abs(metadata.width / metadata.height / (original.width / original.height) - 1) > 0.025) throw new StudioError('IMAGE_EDIT_ASPECT', '编辑结果改变了原图画幅，远端结果已保留；不替换当前封面。', 422);
+      layoutOriginal = original;
+    }
+    const width = ratio ? Math.min(metadata.width, Math.round(metadata.height * ratio)) : metadata.width;
+    const height = ratio ? Math.min(metadata.height, Math.round(metadata.width / ratio)) : metadata.height;
+    const crop = ratio && input.role === "cover" ? { left: Math.floor((metadata.width - width) / 2), top: Math.floor((metadata.height - height) / 2), width, height } : undefined;
+    const source = layoutOriginal ? await sharp(bytes, { limitInputPixels: 36_000_000 }).resize(layoutOriginal.width, layoutOriginal.height, { fit: "fill" }).png().toBuffer() : crop ? await sharp(bytes, { limitInputPixels: 36_000_000 }).extract(crop).png().toBuffer() : bytes;
+    const sourceMetadata = crop || layoutOriginal ? await sharp(source).metadata() : metadata;
     // Keep PNG compatibility (including transparency) while targeting roughly 1 MiB.
     // Work from the original bytes on every pass to avoid accumulating losses.
-    let normalized = await sharp(source).png({ palette: true, quality: 85, effort: 7 }).toBuffer();
+    let normalized = await sharp(source).png(input.preserveLayout ? { effort: 7 } : { palette: true, quality: 85, effort: 7 }).toBuffer();
     for (const scale of [0.85, 0.7, 0.55, 0.4, 0.3]) {
-      if (normalized.length <= 1024 * 1024) break;
+      if (input.preserveLayout || normalized.length <= 1024 * 1024) break;
       normalized = await sharp(source, { limitInputPixels: 36_000_000 })
         .resize({ width: Math.max(1, Math.round(sourceMetadata.width! * scale)), height: Math.max(1, Math.round(sourceMetadata.height! * scale)), fit: "inside", withoutEnlargement: true })
         .png({ palette: true, quality: 80, effort: 7 }).toBuffer();
@@ -157,7 +215,7 @@ export class StudioMedia {
     const dimensions = await sharp(normalized).metadata();
     const asset = await this.artifacts.save({ ownerType: "project", ownerId: input.projectId, bytes: normalized, extension: "png", mime: "image/png", role: input.role, title: input.format === "cards" ? "知识贴图" : input.role === "cover" ? "GPT Image 封面" : "GPT Image 插图", sourceRevision: input.contentRevision, width: dimensions.width, height: dimensions.height, format: input.format, idempotencyKey: `image:${remoteId}:${digest(input)}` });
     const stale = this.outdated(input, "visual_spec", input.visualRevision);
-    if (!this.repo.get("media_provenance", `image:${asset.id}`)) this.repo.put("media_provenance", `image:${asset.id}`, { projectId: input.projectId, sessionId: input.sessionId, assetId: asset.id, contentRevision: input.contentRevision, visualRevision: input.visualRevision, model: config.model, promptHash: digest(input.prompt), role: input.role }, 0);
+    if (!this.repo.get("media_provenance", `image:${asset.id}`)) this.repo.put("media_provenance", `image:${asset.id}`, { projectId: input.projectId, sessionId: input.sessionId, assetId: asset.id, contentRevision: input.contentRevision, visualRevision: input.visualRevision, model: config.model, promptHash: digest(input.prompt), referenceSources: input.referenceSources ?? [], preserveLayout: Boolean(input.preserveLayout), role: input.role }, 0);
     if (stale) this.repo.put("asset", asset.id, { ...asset.data, stale: true }, asset.revision);
     context.checkpoint({ assetId: asset.id }, remoteId ?? "synchronous-response");
     return { assetId: asset.id, width: dimensions.width, height: dimensions.height, stale, visualReview: "not_verified", model: config.model, ...(remoteId ? { remoteId } : {}) };

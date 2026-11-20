@@ -12,8 +12,40 @@ function connectionError(error: unknown, signal: AbortSignal): LlmError {
   return new LlmError(code === "TIMEOUT" ? "文本模型连接或响应超时，请稍后继续原研究。" : `文本模型连接中断${hint}，请检查网络后继续原研究；已有资料与进度已保留。`, code);
 }
 
-function responseError(response: Response): LlmError {
+/** Only known structured codes become public diagnostics; provider prose may
+ * echo credentials, prompts or article text and must never enter session logs. */
+function contentRejection(error: unknown, bigmodel: boolean, status?: number): LlmError | undefined {
+  if (!error || typeof error !== 'object') return;
+  const { code, type } = error as { code?: unknown; type?: unknown };
+  const rejected = (bigmodel && String(code) === '1301') || [code, type].some(value => value === 'content_filter' || value === 'content_policy_violation');
+  if (rejected) return new LlmError(`文本模型因内容安全检查拒绝了本次请求${bigmodel && String(code) === '1301' ? '（智谱 1301）' : ''}，本轮已停止；已有正文与进度已保留。服务未指出具体触发片段，请核查原始资料及相关表述后再继续。`, 'CONTENT_FILTER', { status });
+}
+
+async function providerErrorBody(response: Response): Promise<unknown> {
+  if (!response.body) return;
+  const reader = response.body.getReader();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([(async () => {
+      const chunks: Uint8Array[] = []; let size = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > 16_384) return;
+        chunks.push(value);
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      return body && typeof body === 'object' ? body.error : undefined;
+    })(), new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 1500); })]);
+  } catch { return undefined; }
+  finally { clearTimeout(timer); void reader.cancel().catch(() => undefined); reader.releaseLock(); }
+}
+
+async function responseError(response: Response, bigmodel: boolean): Promise<LlmError> {
   const status = response.status;
+  const rejection = contentRejection(await providerErrorBody(response), bigmodel, status);
+  if (rejection && [400, 403, 422].includes(status)) return rejection;
   const code = status === 429 ? "RATE_LIMIT" : status === 408 || status === 504 ? "TIMEOUT" : status >= 500 ? "SERVER" : [401, 403].includes(status) ? "INVALID_CREDENTIAL" : "INVALID_REQUEST";
   const message = code === "INVALID_CREDENTIAL" ? "文本模型认证或权限失败，请检查设置中的密钥与服务权限。" : code === "RATE_LIMIT" ? "文本模型请求受限（HTTP 429），请稍后继续原研究。" : `文本模型请求失败（HTTP ${status}），已有资料与进度已保留。`;
   const raw = response.headers.get("retry-after"), seconds = raw && /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) * 1000 : raw ? Date.parse(raw) - Date.now() : 0;
@@ -21,6 +53,16 @@ function responseError(response: Response): LlmError {
 }
 
 export type ChatConnection = { baseURL: string; apiKey: string; model: string; contextWindow?: number; toolChoice?: string; inspectionImages?: { mediaType: string; data: string; label: string }[] };
+/** OpenAI-compatible prompt totals include cache hits; DSH usage buckets do not. */
+export function compatibleUsage(raw: { prompt_tokens?: number; completion_tokens?: number; prompt_cache_hit_tokens?: number; prompt_cache_miss_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } }) {
+  const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  const prompt = raw.prompt_tokens, output = raw.completion_tokens;
+  if (!count(prompt) || !count(output)) return undefined;
+  const detail = raw.prompt_tokens_details?.cached_tokens, hit = raw.prompt_cache_hit_tokens;
+  const cached = count(detail) ? detail : count(hit) ? hit : undefined;
+  if (cached === undefined || cached > prompt || (count(detail) && count(hit) && detail !== hit) || (count(raw.prompt_cache_miss_tokens) && cached + raw.prompt_cache_miss_tokens !== prompt)) return { inputTokens: prompt, outputTokens: output, totalTokens: prompt + output };
+  return { inputTokens: prompt - cached, outputTokens: output, cacheReadTokens: cached, totalTokens: prompt + output };
+}
 /** Transport adapter only: all tool selection, turns and history stay inside Harness. */
 export class StudioChatAdapter extends LlmAdapter {
   constructor(private connection: (options?: GenerateOptions) => ChatConnection,
@@ -69,6 +111,7 @@ export class StudioChatAdapter extends LlmAdapter {
     const base = connection.baseURL.replace(/\/$/, "");
     const endpoint = base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
     const mimo = isMiMoEndpoint(endpoint);
+    const bigmodel = new URL(endpoint).hostname === 'open.bigmodel.cn';
     // Some compatible gateways keep the SSE connection open after [DONE].
     // Protocol completion, rather than TCP EOF, ends a Harness step. Bound a
     // stalled gateway as well, including the response headers and reader.
@@ -86,12 +129,12 @@ export class StudioChatAdapter extends LlmAdapter {
     try { response = await fetch(endpoint, { method: "POST", signal, headers: {
       "content-type": "application/json", authorization: `Bearer ${connection.apiKey}`, ...attributionHeaders(),
     }, redirect: "error", body: JSON.stringify({ model: options.model, messages, stream: true, stream_options: { include_usage: true },
-      ...(mimo ? { max_completion_tokens: Math.min(options.maxTokens ?? textModelLimits(options.model).maxOutputTokens, textModelLimits(options.model).maxOutputTokens), thinking: { type: 'disabled' } } : { max_tokens: options.maxTokens ?? textModelLimits(options.model).maxOutputTokens }),
+      ...(mimo ? { max_completion_tokens: Math.min(options.maxTokens ?? textModelLimits(options.model).maxOutputTokens, textModelLimits(options.model).maxOutputTokens), thinking: { type: 'disabled' } } : { max_tokens: options.maxTokens ?? textModelLimits(options.model).maxOutputTokens, ...(new URL(endpoint).hostname === 'open.bigmodel.cn' && options.model === 'glm-5.3-flash' ? { thinking: { type: 'disabled' } } : {}) }),
       ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
       ...(options.tools?.length ? { tools: options.tools.map(tool => ({ type: "function", function: { name: tool.name, description: tool.description, parameters: mimo?miMoToolSchema(tool.parameters):tool.parameters } })) } : {}),
       ...(connection.toolChoice&&options.tools?.some(tool=>tool.name===connection.toolChoice)?{tool_choice:{type:'function',function:{name:connection.toolChoice}}}:{}),
     }) }); } catch (error) { clearTimeout(idleTimer!); options.signal?.throwIfAborted(); throw connectionError(error, signal); }
-    if (!response.ok || !response.body) { clearTimeout(idleTimer!); await response.body?.cancel().catch(() => undefined); throw response.ok ? new LlmError("文本模型没有返回响应正文。", "INVALID_RESPONSE") : responseError(response); }
+    if (!response.ok || !response.body) { clearTimeout(idleTimer!); const failure = response.ok ? new LlmError("文本模型没有返回响应正文。", "INVALID_RESPONSE") : await responseError(response, bigmodel); options.signal?.throwIfAborted(); throw failure; }
     touch();
     const reader = response.body.getReader(), decoder = new TextDecoder();
     let pending = "", nextIndex = 0, finish: "stop" | "tool-calls" | "max-tokens" = "stop", ended = false;
@@ -120,11 +163,13 @@ export class StudioChatAdapter extends LlmAdapter {
           const value = line.slice(5).trim();
           if (value === "[DONE]") { ended = true; break stream; }
           if (!value) continue;
-          let item: { error?: unknown; usage?: { prompt_tokens?: number; completion_tokens?: number }; choices?: { finish_reason?: string; delta?: { content?: string; reasoning_content?: string; tool_calls?: { index: number; id?: string; function?: { name?: string; arguments?: string } }[] } }[] };
+          let item: { error?: unknown; usage?: Parameters<typeof compatibleUsage>[0]; choices?: { finish_reason?: string; delta?: { content?: string; reasoning_content?: string; tool_calls?: { index: number; id?: string; function?: { name?: string; arguments?: string } }[] } }[] };
           try { item = JSON.parse(value); } catch { throw new LlmError("文本模型返回无法解析的流式数据，未保存为成功回复。", "INVALID_RESPONSE"); }
-          if (!item || typeof item !== "object" || Array.isArray(item) || item.error) throw new LlmError("文本模型返回错误或无效数据，未保存为成功回复。", "INVALID_RESPONSE");
-          if (item.usage) yield { type: "usage", usage: { inputTokens: item.usage.prompt_tokens ?? 0, outputTokens: item.usage.completion_tokens ?? 0 } };
+          if (item?.error) throw contentRejection(item.error, bigmodel) ?? new LlmError("文本模型返回错误或无效数据，未保存为成功回复。", "INVALID_RESPONSE");
+          if (!item || typeof item !== "object" || Array.isArray(item)) throw new LlmError("文本模型返回错误或无效数据，未保存为成功回复。", "INVALID_RESPONSE");
+          if (item.usage) { const usage = compatibleUsage(item.usage); if (usage) yield { type: "usage", usage }; }
           for (const choice of item.choices ?? []) {
+            if (choice.finish_reason === 'content_filter') throw contentRejection({ code: 'content_filter' }, bigmodel)!;
             if (choice.finish_reason) { ended = true; finish = choice.finish_reason === "tool_calls" ? "tool-calls" : choice.finish_reason === "length" ? "max-tokens" : "stop"; }
             for (const [key, text] of [["reasoning", choice.delta?.reasoning_content], ["text", choice.delta?.content]] as const) {
               if (!text) continue;

@@ -7,12 +7,12 @@ export type VoiceResult = { file: string; words: VoiceWord[]; requestId?: string
 type VoiceEvent = { code?: string; request_id?: string; output?: { finish_reason?: string; audio?: { url?: string }; sentence?: { index?: number; words?: VoiceWord[] } } };
 
 /** Parse SSE multiline data fields; timestamp events may repeat the same sentence. */
-export function parseVoiceEvents(text: string): { url: string; words: VoiceWord[]; requestId?: string } {
+function voiceEventParser() {
   const words = new Map<string, VoiceWord>();
   let url = "", finished = false, requestId: string | undefined;
-  for (const block of text.replace(/\r\n/g, "\n").split("\n\n")) {
+  const push = (block: string) => {
     const data = block.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
-    if (!data || data === "[DONE]") continue;
+    if (!data || data === "[DONE]") return;
     const event = JSON.parse(data) as VoiceEvent;
     if (event.code) throw new Error(`语音服务返回错误（${event.code}）。`);
     requestId = event.request_id || requestId;
@@ -23,13 +23,54 @@ export function parseVoiceEvents(text: string): { url: string; words: VoiceWord[
       if (!word.text || !Number.isFinite(word.begin_time) || !Number.isFinite(word.end_time) || word.begin_time < 0 || word.end_time <= word.begin_time) throw new Error("语音字时间戳无效。");
       words.set(`${output?.sentence?.index ?? 0}:${word.begin_index ?? word.begin_time}:${word.end_index ?? word.end_time}`, word);
     }
+  };
+  const complete = () => finished && !!url && words.size > 0;
+  const result = () => {
+    if (!finished || !url || !words.size) throw new Error("语音流不完整，缺少完成标记、完整音频或字时间戳。");
+    const result = [...words.values()].sort((a, b) => a.begin_time - b.begin_time);
+    // Provider timestamps must be request-global; sentence-local resets are ambiguous.
+    const ordered = [...words.values()];
+    if (ordered.some((word, index) => index > 0 && word.begin_time < ordered[index - 1].begin_time)) throw new Error("语音时间戳跨句回退，不能可靠同步。");
+    return { url, words: result, requestId };
+  };
+  return { push, complete, result };
+}
+
+export function parseVoiceEvents(text: string): { url: string; words: VoiceWord[]; requestId?: string } {
+  const parser = voiceEventParser();
+  for (const block of text.replace(/\r\n/g, "\n").split("\n\n")) parser.push(block);
+  return parser.result();
+}
+
+/** A finished SSE event is the protocol boundary; EOF may be delayed or reset.
+ * Never repeat the paid POST to recover an already completed synthesis. */
+export async function readVoiceEvents(response: Response, limit = 32 * 1024 * 1024) {
+  if (!response.body) throw new Error("语音服务返回空响应。");
+  const reader = response.body.getReader(), decoder = new TextDecoder(), parser = voiceEventParser();
+  let pending = "", size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        pending += decoder.decode();
+        if (pending.trim()) parser.push(pending.replace(/\r\n/g, "\n"));
+        return parser.result();
+      }
+      size += value.byteLength;
+      if (size > limit) throw new Error("语音响应超过大小限制。");
+      pending += decoder.decode(value, { stream: true });
+      let boundary: RegExpExecArray | null;
+      while ((boundary = /\r?\n\r?\n/.exec(pending))) {
+        parser.push(pending.slice(0, boundary.index).replace(/\r\n/g, "\n"));
+        pending = pending.slice(boundary.index + boundary[0].length);
+      }
+      if (parser.complete()) return parser.result();
+    }
+  } finally {
+    // A remote cancellation handshake must not hold up the saved result.
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-  if (!finished || !url || !words.size) throw new Error("语音流不完整，缺少完成标记、完整音频或字时间戳。");
-  const result = [...words.values()].sort((a, b) => a.begin_time - b.begin_time);
-  // Provider timestamps must be request-global; sentence-local resets are ambiguous.
-  const ordered = [...words.values()];
-  if (ordered.some((word, index) => index > 0 && word.begin_time < ordered[index - 1].begin_time)) throw new Error("语音时间戳跨句回退，不能可靠同步。");
-  return { url, words: result, requestId };
 }
 
 export async function limitedVoiceBody(response: Response, limit: number): Promise<Buffer> {
@@ -43,7 +84,8 @@ export async function limitedVoiceBody(response: Response, limit: number): Promi
       if (size > limit) throw new Error("语音响应超过大小限制。");
       chunks.push(value);
     }
-  } catch (error) { await reader.cancel().catch(() => {}); throw error; }
+  } catch (error) { void reader.cancel().catch(() => {}); throw error; }
+  finally { reader.releaseLock(); }
   return Buffer.concat(chunks);
 }
 
@@ -67,7 +109,7 @@ export async function requestVoice(text: string, config: VoiceConnection, signal
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000), redirect: "error",
   });
   if (!response.ok) throw new Error(`语音合成失败（HTTP ${response.status}），请检查业务空间、模型与音色权限。`);
-  return parseVoiceEvents((await limitedVoiceBody(response, 32 * 1024 * 1024)).toString("utf8"));
+  return readVoiceEvents(response);
 }
 export async function downloadVoice(parsed: { url: string }, signal?: AbortSignal) {
   const url = new URL(parsed.url);

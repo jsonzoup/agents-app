@@ -8,6 +8,27 @@ import { generationSchema, generationInstructions } from "../lib/studio/generati
 import { voiceDelivery } from "../server/video-delivery";
 import { missingCompositionOutputs } from "../lib/studio/composition";
 
+test('explicit image revalidation preserves old provenance and refuses foreign or changed revisions',async()=>{
+ const home=await mkdtemp(path.join(tmpdir(),'draft-image-reuse-')),repo=new StudioRepository(path.join(home,'db.sqlite')),service=new StudioService(home,repo);
+ try{
+  const p=service.createProject('fixture','article','p').project;
+  expect(service.tools(repo.conversation('project',p.id)).image_reuse).toBeDefined();
+  repo.put('visual_spec',p.id,{contentRevision:p.revision,stale:false},0);
+  const old=await service.artifacts.save({ownerType:'project',ownerId:p.id,bytes:Buffer.from('fixture-image'),extension:'png',mime:'image/png',role:'illustration',title:'old',sourceRevision:0,width:30,height:20});
+  repo.put('asset',old.id,{...old.data,stale:true},old.revision);
+  repo.put('media_provenance',`image:${old.id}`,{model:'gpt-image-2',assetId:old.id,contentRevision:0},0);
+  const result=await service.reuseProjectImage(p.id,old.id,1,'已逐项核对抽象构图与当前正文一致，不含旧版本事实。','reuse');
+  expect(result.assetId).not.toBe(old.id);expect(result.generated).toBe(false);
+  expect(repo.get('asset',old.id)?.data.stale).toBe(true);expect(repo.get('asset',old.id)?.data.sourceRevision).toBe(0);
+  expect(repo.get('asset',result.assetId)?.data.sourceRevision).toBe(1);
+  expect(repo.get('media_provenance',`image:${result.assetId}`)?.data.reusedFromAssetId).toBe(old.id);
+  expect((await service.reuseProjectImage(p.id,old.id,1,'已逐项核对抽象构图与当前正文一致，不含旧版本事实。','reuse')).assetId).toBe(result.assetId);
+  await expect(service.reuseProjectImage(p.id,old.id,2,'已核对当前正文中的抽象构图相符。','changed')).rejects.toThrow('更新');
+  const other=service.createProject('other','article','other').project;repo.put('visual_spec',other.id,{contentRevision:1,stale:false},0);
+  await expect(service.reuseProjectImage(other.id,old.id,1,'已核对当前正文中的抽象构图相符。','foreign')).rejects.toThrow('本作品');
+ }finally{await service.close();repo.close();await rm(home,{recursive:true,force:true});}
+});
+
 test("completion checks every selected format including real illustrations and both video directions", () => {
   const content = { title: "标题", shortTitle: "", body: "正文" };
   expect(missingCompositionOutputs(["title", "short_title", "text", "rich_article", "cards", "video_portrait", "video_landscape"], content, { richArticle: [], cards: [], videos: { portrait: { assetId: "movie", coverAssetId: "cover" } } })).toEqual(["短标题", "图文", "贴图", "横版视频与封面"]);
@@ -15,6 +36,19 @@ test("completion checks every selected format including real illustrations and b
   expect(missingCompositionOutputs(["rich_article"], content, illustrated)).toEqual(["图文"]);
   expect(missingCompositionOutputs(["rich_article"], content, { ...illustrated, coverLandscape: "cover" })).toEqual([]);
   expect(generationInstructions({ channels: ["article"], outputs: ["rich_article"], instruction: "" })).toContain("检查现有横版封面实际像素比例");
+});
+
+test("editing only the title preserves image bindings and marks old cover text for review", async () => {
+  const home=await mkdtemp(path.join(tmpdir(),"title-images-")),repo=new StudioRepository(path.join(home,"db.sqlite")),service=new StudioService(home,repo);
+  try {
+    const {project}=service.createProject("旧标题","article","new"), article=service.saveArticle(project.id,"旧标题","第一段。\n\n第二段。",project.revision);
+    for(const [id,role] of [["cover","cover"],["inline","illustration"]]) repo.put("asset",id!,{ownerType:"project",ownerId:project.id,sourceRevision:article.revision,stale:false,mime:"image/png",role,width:1536,height:1024},0);
+    service.saveComposition(project.id,{coverLandscape:"cover",richArticle:[{assetId:"inline",afterParagraph:1,caption:"说明"}]},0,article.revision,"layout");
+    const next=service.saveArticle(project.id,"新标题",article.data.body,article.revision);
+    const view=service.composition(project.id);expect(view.layout?.data.stale).toBe(false);expect(view.layout?.data.value.coverLandscape).toBe("cover");expect(view.layout?.data.value.richArticle?.[0]?.assetId).toBe("inline");
+    expect(repo.get<any>("asset","cover")?.data).toMatchObject({stale:false,sourceRevision:next.revision,titleNeedsReview:true});expect(view.coverTitleNeedsReview).toBe(true);
+    const changed=service.saveArticle(project.id,"新标题","正文有实质修改。",next.revision);expect(service.composition(project.id).layout?.data.stale).toBe(true);expect(repo.get<any>("asset","inline")?.data.stale).toBe(true);expect(changed.revision).toBe(next.revision+1);
+  } finally {await service.close();repo.close();await rm(home,{recursive:true,force:true});}
 });
 
 test("unified formats reuse evidence and one session; layout validates scope, versions, direction, order and text changes", async () => {

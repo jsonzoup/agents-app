@@ -1,3 +1,7 @@
+import { knowledgeEntries, knowledgeEntry, knowledgeWikiGraph } from "../lib/studio/entries";
+import { workStatus } from "../lib/studio/work-status";
+import { verifyAIHotConnection } from '../lib/studio/aihot-verification';
+import { reviewFeedback } from '../lib/studio/review-feedback';
 import { EDITORIAL_VERSION, feedbackSchema, voiceProfileSchema } from "../lib/studio/editorial-contract";
 import { summarySchema, shortBodySchema } from "../lib/studio/generation";
 import { categoryKeys } from "../lib/studio/asset-categories";
@@ -17,7 +21,7 @@ import { researchBudgetSchema } from "../lib/studio/research";
 import { researchBudget } from "../lib/studio/domain";
 import { storageDiagnostics } from "../lib/studio/backup";
 import { chatEvent } from "../lib/studio/chat-transport";
-import { conversationEvents } from "../lib/studio/http";
+import { conversationEvents, studioRequestLimit } from "../lib/studio/http";
 import { researchScheduleSchema, researchQuestionSchema } from "../lib/studio/scheduler";
 import { StudioGraph } from "../lib/studio/graph";
 import { dependencyHealth } from "../lib/studio/health";
@@ -29,11 +33,15 @@ import { studioAnalytics } from "../lib/studio/analytics";
 import { effectiveSourcePolicy, sourcePolicyVersion } from "../lib/studio/source-policy";
 import { collectionSettingsSchema } from "../lib/studio/collection";
 import { hotspotSettingsSchema } from "../lib/studio/hotspots";
-import { generationSchema, topicsSchema } from "../lib/studio/generation";
+import { generationDefaultsSchema, generationSchema, topicsSchema } from "../lib/studio/generation";
 import { conversationTitle } from "../lib/studio/conversation-title";
 import { compositionSchema } from "../lib/studio/composition";
 import { reviewPolicy, reviewPolicySchema } from "../lib/studio/review-policy";
 import { storyboardSchema } from "../lib/studio/video-storyboard";
+import { scoreForProject } from "../lib/studio/editorial-score";
+import { defaultChannelFooters } from "../lib/studio/wechat-footer";
+import { seriesSchema, outlineChaptersSchema } from "../lib/studio/series";
+import { projectSeries } from "../lib/studio/project-series";
 
 const state = globalThis as typeof globalThis & { __studioService?: StudioService; __studioToken?: string };
 export const service = () => {
@@ -62,7 +70,7 @@ studio.use("*", async (c, next) => {
   if (!["GET", "HEAD", "OPTIONS"].includes(c.req.method)) {
     const given = c.req.header("x-draft-studio-token") ?? "", expected = browserToken();
     if (c.req.header("origin") !== `http://${host}` || given.length !== expected.length || !timingSafeEqual(Buffer.from(given), Buffer.from(expected))) return c.json({ error: "本机会话校验失败，请刷新页面。" }, 403);
-    if (Number(c.req.header("content-length") ?? 0) > 1024 * 1024) return c.json({ error: "请求过大。" }, 413);
+    if (Number(c.req.header("content-length") ?? 0) > studioRequestLimit(c.req.raw)) return c.json({ error: "请求过大。" }, 413);
   }
   await next();
 });
@@ -104,6 +112,9 @@ function activityResult(type: "project" | "research", id: string): { href: strin
   if (repo.get("skill_maintenance", id)) return { href: "/settings?tab=小墨人设", label: "查看技能" };
   return { href: `/topics?${new URLSearchParams({ researchRunId: id, results: "1" })}`, label: "查看本轮选题" };
 }
+function activityStatus(type: "project" | "research", id: string) {
+  const value=workStatus(studioRepository(),type,id); return { ...value, executionStatus: studioRepository().executionStatus(type,id) };
+}
 studio.get("/session", c => c.json({ token: browserToken() }));
 studio.get("/analytics", c => {
   const days = z.coerce.number().pipe(z.union([z.literal(7), z.literal(30), z.literal(90)])).parse(c.req.query("days") ?? 30);
@@ -117,6 +128,52 @@ studio.post("/knowledge/build", async c => {
 });
 studio.get("/model-settings", async c => c.json(await service().settings.public()));
 studio.get("/review-policy", c => c.json(reviewPolicy(studioRepository())));
+studio.get("/channel-footers", c => c.json(studioRepository().get("channel_footers", "default")?.data ?? defaultChannelFooters));
+studio.put("/channel-footers", async c => {
+  const value = z.object({ wechat: z.string().max(2000), toutiao: z.string().max(2000) }).strict().parse(await c.req.json());
+  const repo = studioRepository(), old = repo.get("channel_footers", "default");
+  repo.put("channel_footers", "default", value, old?.revision ?? 0); return c.json(value);
+});
+studio.get("/generation-defaults", c => c.json(studioRepository().get<{outputs: string[]}>("generation_defaults", "default")?.data ?? { outputs: null }));
+studio.get("/series", c => {
+  const list = studioRepository().list("series", paging(new URL(c.req.url)));
+  return c.json({ ...list, items: list.items.map(row => {
+    service().series.reconcile(row.id);
+    const item = service().series.get(row.id);
+    return { ...item, plan: service().series.plan(item.id), currentEpisode: item.data.currentEpisodeId ? studioRepository().get("series_episode", String(item.data.currentEpisodeId)) : null, schedulerError: studioRepository().get("series_scheduler_error", item.id)?.data };
+  }) });
+});
+studio.get("/series/:id", c => c.json(service().series.get(c.req.param("id"))));
+studio.put("/series/:id", async c => {
+  const input = z.object({ value: seriesSchema, expectedRevision: z.number().int().nonnegative() }).strict().parse(await c.req.json());
+  return c.json(service().series.save(c.req.param("id"), input.value, input.expectedRevision));
+});
+studio.get("/series/:id/episodes", c => {
+  service().series.get(c.req.param("id"));
+  return c.json(studioRepository().list("series_episode", { ...paging(new URL(c.req.url)), equals: { seriesId: c.req.param("id") } }));
+});
+studio.get("/series/:id/context", c => c.json(service().series.context(c.req.param("id"))));
+studio.get("/series/:id/chapters", c => c.json({ items: service().series.chapters(c.req.param("id")) }));
+studio.post("/series/:id/outline", async c => {
+  const input = z.object({ expectedRevision: z.number().int().nonnegative(), feedback: z.string().trim().max(4000).default(""), proposedOutline: outlineChaptersSchema.optional(), idempotencyKey: z.string().min(1).max(100) }).strict().parse(await c.req.json());
+  return c.json(service().series.requestOutline(c.req.param("id"), input.expectedRevision, input.feedback, input.idempotencyKey, input.proposedOutline), 202);
+});
+studio.post("/series/:id/outline/approve", async c => {
+  const input = z.object({ expectedRevision: z.number().int().nonnegative(), planRevision: z.number().int().positive(), outline: outlineChaptersSchema }).strict().parse(await c.req.json());
+  return c.json(service().series.approveOutline(c.req.param("id"), input.outline, input.expectedRevision, input.planRevision));
+});
+studio.post("/series/:id/run", async c => {
+  const input = z.object({ idempotencyKey: z.string().min(1).max(100), retry: z.boolean().default(false) }).strict().parse(await c.req.json());
+  return c.json(service().series.runNow(c.req.param("id"), input.idempotencyKey, input.retry), 202);
+});
+studio.post("/series/:id/next", async c => {
+  const input = z.object({ idempotencyKey: z.string().min(1).max(100), expectedSequence: z.number().int().positive() }).strict().parse(await c.req.json());
+  return c.json(service().series.startNext(c.req.param("id"), input.idempotencyKey, input.expectedSequence), 202);
+});
+studio.put("/generation-defaults", async c => {
+  const value = generationDefaultsSchema.parse(await c.req.json()), repo = studioRepository(), old = repo.get("generation_defaults", "default");
+  repo.put("generation_defaults", "default", value, old?.revision ?? 0); return c.json(value);
+});
 studio.put("/review-policy", async c => {
   const value = reviewPolicySchema.parse(await c.req.json()), repo = studioRepository(), old = repo.get("review_policy", "default");
   repo.put("review_policy", "default", value, old?.revision ?? 0); return c.json(value);
@@ -174,7 +231,7 @@ studio.post("/knowledge/engine/sync", async c => {
   const input = z.object({ idempotencyKey: z.string().min(1).max(200) }).strict().parse(await c.req.json());
   return c.json(service().engine.sync(input.idempotencyKey), 202);
 });
-studio.get("/projects", c => c.json(studioRepository().list("project", paging(new URL(c.req.url)))));
+studio.get("/projects", c => { const repo=studioRepository(), page=repo.list("project", paging(new URL(c.req.url))); return c.json({...page,items:page.items.map(project=>({...project,qualityScore:scoreForProject(repo,project),series:projectSeries(repo,project.id)}))}); });
 studio.post("/projects", async c => {
   const body = z.object({ title: z.string().min(1).max(300), channel: z.literal("article").default("article"), topicId: z.string().optional(), idempotencyKey: z.string().min(1).max(150), intent: z.string().optional(), generation: generationSchema.optional() }).strict().parse(await c.req.json());
   const result = service().createProject(body.title, body.channel, body.idempotencyKey, body.topicId);
@@ -186,7 +243,7 @@ studio.post("/projects/start", async c => {
   const input = z.object({ text: z.string().trim().min(1).max(32000), idempotencyKey: z.string().min(1).max(150), topicId: z.string().min(1).optional(), generation: generationSchema.optional() }).strict().parse(await c.req.json());
   return c.json(service().startProject(input.text, input.idempotencyKey, input.topicId, input.generation), 201);
 });
-studio.get("/projects/:id", c => { const project = studioRepository().get("project", c.req.param("id")); if (!project || studioRepository().isDeleted("project", project.id)) return c.json({ error: "文章不存在。" }, 404); return c.json({ project, generationSelection: studioRepository().list<{ selection: unknown }>("generation_request", { equals: { projectId: project.id }, limit: 1 }).items[0]?.data.selection, conversation: conversation("project", project.id), sections: ["creative_brief", "visual_spec", "video_script", "scene"].map(kind => ({ kind, value: studioRepository().get(kind, project.id) })) }); });
+studio.get("/projects/:id", c => { const project = studioRepository().get("project", c.req.param("id")); if (!project || studioRepository().isDeleted("project", project.id)) return c.json({ error: "文章不存在。" }, 404); return c.json({ project, series:projectSeries(studioRepository(),project.id), qualityScore:scoreForProject(studioRepository(),project), generationSelection: studioRepository().list<{ selection: unknown }>("generation_request", { equals: { projectId: project.id }, limit: 1 }).items[0]?.data.selection, conversation: conversation("project", project.id), sections: ["creative_brief", "visual_spec", "video_script", "scene"].map(kind => ({ kind, value: studioRepository().get(kind, project.id) })) }); });
 studio.post('/projects/:id/voices/recover-existing', async c => {
   const input = z.object({ sceneIds: z.array(z.string().min(1).max(200)).min(1).max(20) }).strict().parse(await c.req.json());
   return c.json(await service().recoverExistingVoices(c.req.param('id'), input.sceneIds), 202);
@@ -222,6 +279,27 @@ studio.put("/editorial/voice",async c=>{const args=z.object({value:voiceProfileS
 studio.get("/projects/:id/feedback",c=>c.json(service().editorialFeedback(c.req.param("id"))));
 studio.post("/projects/:id/feedback",async c=>{const args=z.object({value:feedbackSchema,idempotencyKey:z.string().min(1).max(200)}).strict().parse(await c.req.json());return c.json(service().saveEditorialFeedback(c.req.param("id"),args.value,args.idempotencyKey));});
 studio.get("/projects/:id/composition", c => c.json(service().composition(c.req.param("id"))));
+studio.post('/projects/:id/reuse-image',async c=>{
+  const input=z.object({assetId:z.string().min(1).max(200),expectedRevision:z.number().int().positive(),reason:z.string().trim().min(10).max(2000),idempotencyKey:z.string().min(1).max(200)}).strict().parse(await c.req.json());
+  return c.json(await service().reuseProjectImage(c.req.param('id'),input.assetId,input.expectedRevision,input.reason,input.idempotencyKey));
+});
+studio.post("/projects/:id/restore-title-images", async c => {
+  const input=z.object({expectedRevision:z.number().int().positive()}).strict().parse(await c.req.json()),repo=studioRepository(),id=c.req.param("id");
+  const project=repo.get<StudioProject>("project",id),previous=project && repo.version<StudioProject>("project",id,project.revision-1),layout=repo.get<any>("composition",id);
+  if(!project||project.revision!==input.expectedRevision||!previous||!layout||!layout.data.stale||layout.data.contentRevision!==previous.revision)throw new StudioError("VERSION_CONFLICT","作品或图片状态已变化，请刷新后重试。",409);
+  const comparable=(value:StudioProject)=>({body:value.body,shortTitle:value.shortTitle??"",shortBody:value.shortBody??"",summary:value.summary??"",topics:value.topics??[],channel:value.channel,evidenceHash:value.evidenceHash??""});
+  if(project.data.title===previous.data.title||JSON.stringify(comparable(project.data))!==JSON.stringify(comparable(previous.data)))throw new StudioError("RESTORE_NOT_TITLE_ONLY","上次修改不只是标题，不能自动恢复图片。",422);
+  if(repo.executionStatus("project",id)!=="idle")throw new StudioError("SESSION_BUSY","作品仍有任务运行，请完成后恢复图片。",409);
+  const value=layout.data.value,ids=[...(value.richArticle??[]).map((x:{assetId:string})=>x.assetId),...(value.cards??[]),value.coverPortrait,value.coverLandscape,value.coverToutiao,value.coverToutiaoList].filter((x:unknown):x is string=>typeof x==="string");
+  const assets=await Promise.all([...new Set<string>(ids)].map(assetId=>service().artifacts.inspect(assetId)));
+  return c.json(repo.transaction(()=>{
+    const current=repo.get<StudioProject>("project",id),currentLayout=repo.get<any>("composition",id);
+    if(current?.revision!==project.revision||currentLayout?.revision!==layout.revision||repo.executionStatus("project",id)!=="idle")throw new StudioError("VERSION_CONFLICT","作品或图片状态已变化，请刷新后重试。",409);
+    for(const asset of assets){const now=repo.get<any>("asset",asset.id);if(!now||now.revision!==asset.revision||now.data.ownerType!=="project"||now.data.ownerId!==id||now.data.sourceRevision!==previous.revision||!now.data.stale||now.data.reason!=="content updated"||!String(now.data.mime).startsWith("image/"))throw new StudioError("RESTORE_ASSET_CONFLICT","素材已变化，不能自动恢复。",409);repo.put("asset",now.id,{...now.data,sourceRevision:project.revision,stale:false,reason:undefined,invalidatedBy:undefined,...(now.data.role==="cover"?{titleNeedsReview:true}:{})},now.revision);}
+    const restored=service().saveComposition(id,value,currentLayout.revision,project.revision,`restore-title-images:${project.revision}:${layout.revision}`);
+    return {restored:assets.length,layout:restored,coverTitleNeedsReview:true};
+  }));
+});
 studio.post("/projects/:id/draft", async c => {
   const input = z.object({ expectedRevision: z.number().int().positive(), idempotencyKey: z.string().min(1).max(200) }).strict().parse(await c.req.json());
   return c.json(await service().saveDraft(c.req.param("id"), input.expectedRevision, input.idempotencyKey));
@@ -238,7 +316,7 @@ studio.get("/projects/:id/reviews", c => {
   const chat = conversation("project", c.req.param("id"));
   const project = studioRepository().get<StudioProject>("project", chat.ownerId)!;
   const page = studioRepository().list("quality_report", { ...paging(new URL(c.req.url)), equals: { writerSessionId: chat.sessionId } });
-  return c.json({ ...page, items: page.items.map(report => ({ ...report, current: report.data.editorialVersion===EDITORIAL_VERSION && report.data.editorialCardHash===digest(studioRepository().get("creative_brief",project.id)?.data??null) && !report.data.stale && report.data.contentHash === project.data.contentHash && report.data.evidenceHash === (project.data.evidenceHash ?? digest([])) && (report.data.contentRevision === project.revision || project.data.reviewId === report.id) })) });
+  return c.json({ ...page, items: page.items.map(report => ({ ...report, data:{...report.data,feedback:reviewFeedback(report.id,report.data)}, current: report.data.editorialVersion===EDITORIAL_VERSION && report.data.editorialCardHash===digest(studioRepository().get("creative_brief",project.id)?.data??null) && !report.data.stale && report.data.contentHash === project.data.contentHash && report.data.evidenceHash === (project.data.evidenceHash ?? digest([])) && (report.data.contentRevision === project.revision || project.data.reviewId === report.id) })) });
 });
 studio.get("/projects/:id/deliveries", c => {
   const chat = conversation("project", c.req.param("id"));
@@ -280,6 +358,10 @@ studio.post("/research", async c => {
   service().accept(result.conversation, `研究并探索这个问题：${input.question}`, `${input.idempotencyKey}:intent`, [], "user", "goal", false, { kind: "research", version: 1, instructions: "先加载研究技能；复用知识库，主动寻找反证，输出有价值的简报与证据包，通过门槛才提交选题。不要生成文章，不凑数量。" });
   return c.json(result, 202);
 });
+studio.post("/research/runs/:id/reopen", async c => {
+  const input = z.object({ idempotencyKey: z.string().min(1).max(180) }).strict().parse(await c.req.json());
+  return c.json(service().reopenResearchRound(c.req.param("id"), input.idempotencyKey), 202);
+});
 studio.get("/topics", c => { const url = new URL(c.req.url); return c.json(studioRepository().topics({ ...paging(url), researchRunId: url.searchParams.get("researchRunId") ?? undefined, lens: url.searchParams.get("lens") ?? undefined, subject: url.searchParams.get("subject") ?? undefined })); });
 studio.get("/topics/:id/location", c => c.json(studioRepository().topicLocation(c.req.param("id"))));
 studio.get("/topics/:id/details", c => c.json(service().topicDetails(c.req.param("id"))));
@@ -298,8 +380,12 @@ studio.get("/activities", c => {
   const page = repo.activities({ ...query, type: type ?? undefined, category: c.req.query("category") });
   return c.json({ ...page, items: page.items.map(item => {
     const chat = repo.conversation(item.type, item.id);
-    return { ...item, category: activityCategory(item.type, item.id), executionStatus: repo.executionStatus(item.type, item.id), latest: repo.latestMessage(chat.id), href: activityHref(item.type, item.id), result: activityResult(item.type, item.id) };
+    return { ...item, category: activityCategory(item.type, item.id), executionStatus: repo.executionStatus(item.type, item.id), workStatus: activityStatus(item.type,item.id), latest: repo.latestMessage(chat.id), href: activityHref(item.type, item.id), result: activityResult(item.type, item.id) };
   }) });
+});
+studio.get("/work-status/:type/:id", c => {
+  const type=z.enum(["project","research"]).parse(c.req.param("type"));
+  return c.json({ status: workStatus(studioRepository(), type, c.req.param("id")) });
 });
 studio.get("/tasks", c => {
   const repo = studioRepository();
@@ -340,7 +426,7 @@ for (const [path, type] of [["/projects/:id/conversations", "project"], ["/resea
   });
   studio.post(`${path}/messages`, async c => { const input = z.object({ text: z.string().min(1).max(32000), idempotencyKey: z.string().min(1), attachments: z.array(z.object({ type: z.enum(["image", "file"]), attachmentId: z.string().regex(/^[a-f0-9]{64}$/) }).strict()).max(4).default([]) }).strict().parse(await c.req.json()); const chat = selected(c); const content = await service().messageAttachments(chat, input.attachments); const intent = service().accept(chat, input.text, input.idempotencyKey, content); return c.json({ accepted: true, intentId: intent.id }, 202); });
   studio.post(`${path}/attachments`, async c => {
-    const input = z.object({ type: z.enum(["image", "file"]), data: z.string().min(1).max(700000), name: z.string().max(200).optional(), mediaType: z.string().optional() }).strict().parse(await c.req.json());
+    const input = z.object({ type: z.enum(["image", "file"]), data: z.string().min(1).max(4 * Math.ceil(8 * 1024 * 1024 / 3)), name: z.string().max(200).optional(), mediaType: z.string().optional() }).strict().parse(await c.req.json());
     return c.json(await service().uploadAttachment(writable(c), input), 201);
   });
   studio.get(`${path}/attachments/:kind/:attachmentId`, async c => {
@@ -371,7 +457,7 @@ studio.get("/source-feeds", c => {
   const pinned = pinnedId && !repo.isDeleted("source_feed", pinnedId) ? repo.get<SourceFeed>("source_feed", pinnedId) : undefined;
   const present = (item: typeof page.items[number]) => {
     const rule = item.data.smartRuleId ? repo.get<import("../lib/studio/source-recognition").SmartRule>("source_rule", item.data.smartRuleId) : undefined;
-    return { ...item, enablement: sourceEnablement(repo, item.id, item.data), crawlPolicy: effectiveSourcePolicy(item.id, item.data), smartRule: rule ? { id: rule.id, revision: rule.revision, rationale: rule.data.input.rationale, paths: rule.data.input.paths, checkedAt: rule.data.trial?.checkedAt, samples: rule.data.trial?.positives.map(doc => ({ url: doc.url, title: doc.title })) } : undefined,
+    return { ...item, ...(item.id==='aihot'?{connection:repo.get('source_connection','aihot')?.data}:{}), enablement: sourceEnablement(repo, item.id, item.data), crawlPolicy: effectiveSourcePolicy(item.id, item.data), smartRule: rule ? { id: rule.id, revision: rule.revision, rationale: rule.data.input.rationale, paths: rule.data.input.paths, checkedAt: rule.data.trial?.checkedAt, samples: rule.data.trial?.positives.map(doc => ({ url: doc.url, title: doc.title })) } : undefined,
       recognition: repo.list("source_recognition", { equals: { sourceId: item.id }, limit: 1 }).items[0] };
   };
   return c.json({ ...page, items: page.items.map(present), ...(pinned ? { pinned: present(pinned) } : {}) });
@@ -392,6 +478,7 @@ studio.post("/source-recognition/cancel", c => {
   return c.json({ cancelled });
 });
 studio.post("/source-feeds", async c => c.json(addSource(studioRepository(), await c.req.json()), 201));
+studio.post('/source-feeds/aihot/check', async c => c.json(await verifyAIHotConnection(studioRepository(),AbortSignal.any([c.req.raw.signal,AbortSignal.timeout(70000)]))));
 studio.get("/collection", c => { const current = service(); return c.json({ settings: current.collection.settings(), jobs: current.repo.list("job", { equals: { kind: "source_collection" }, limit: 10 }).items }); });
 studio.get("/hotspots/history", c => {
   const current = service(), page = current.repo.list("hotspot_run", { ...paging(new URL(c.req.url)), limit: 20 });
@@ -410,7 +497,7 @@ studio.get("/hotspots", c => {
 studio.get("/hotspot-schedules", c => { service().hotspots.settings(); return c.json(studioRepository().list("hotspot_schedule", paging(new URL(c.req.url)))); });
 studio.put("/hotspot-schedules/:id", async c => { const input = z.object({ value: hotspotSettingsSchema, expectedRevision: z.number().int().nonnegative() }).strict().parse(await c.req.json()); return c.json(service().hotspots.save(input.value, input.expectedRevision, Date.now(), c.req.param("id"))); });
 studio.post("/hotspot-schedules/:id/run", async c => { const input = z.object({ idempotencyKey: z.string().min(1).max(200) }).strict().parse(await c.req.json()); return c.json(service().hotspots.run(input.idempotencyKey, Date.now(), c.req.param("id")), 202); });
-studio.put("/hotspots", async c => { const input = z.object({ value: hotspotSettingsSchema.partial({ direction: true }), expectedRevision: z.number().int().nonnegative() }).strict().parse(await c.req.json()); return c.json(service().hotspots.save(input.value, input.expectedRevision)); });
+studio.put("/hotspots", async c => { const input = z.object({ value: hotspotSettingsSchema, expectedRevision: z.number().int().nonnegative() }).strict().parse(await c.req.json()); return c.json(service().hotspots.save(input.value, input.expectedRevision)); });
 studio.post("/hotspots/run", async c => { const input = z.object({ idempotencyKey: z.string().min(1).max(200) }).strict().parse(await c.req.json()); return c.json(service().hotspots.run(input.idempotencyKey), 202); });
 studio.put("/collection", async c => {
   const input = z.object({ value: collectionSettingsSchema, expectedRevision: z.number().int().nonnegative() }).strict().parse(await c.req.json());
@@ -440,6 +527,9 @@ studio.get("/knowledge/search", async c => {
   const query = z.string().trim().min(1).max(4000).parse(c.req.query("q"));
   return c.json(await service().knowledge.search(query, 20, c.req.raw.signal));
 });
+studio.get("/knowledge/entries", c => { const { offset, limit } = paging(new URL(c.req.url)); return c.json(knowledgeEntries(studioRepository(), (c.req.query("q") ?? "").slice(0, 200), offset ?? 0, Math.max(1, limit ?? 30))); });
+studio.get("/knowledge/entries/:id", c => c.json(knowledgeEntry(studioRepository(), c.req.param("id"))));
+studio.get("/knowledge/wiki/graph", c => c.json(knowledgeWikiGraph(studioRepository(), (c.req.query("q") ?? "").slice(0, 200), (c.req.query("focus") ?? "").slice(0, 200))));
 studio.get("/knowledge/graph", async c => c.json(await new StudioGraph(studioRepository()).inspect((c.req.query("q") ?? "").slice(0, 4000), c.req.raw.signal)));
 studio.post("/knowledge/entities/research", async c => {
   const input = z.object({ name: z.string().trim().min(1).max(200), idempotencyKey: z.string().min(1).max(180) }).strict().parse(await c.req.json());

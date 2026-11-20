@@ -1,7 +1,27 @@
 import {test,expect,spyOn} from 'bun:test';
-import {parseVoiceEvents,voiceCues,voiceSrt,downloadVoice} from '../server/video-voice';
+import {parseVoiceEvents,readVoiceEvents,requestVoice,voiceCues,voiceSrt,downloadVoice} from '../server/video-voice';
 const word={text:'证据',begin_index:0,end_index:2,begin_time:80,end_time:400};
 const event=o=>'event:result\r\n'+JSON.stringify(o,null,2).split('\n').map(line=>'data:'+line).join('\r\n')+'\r\n\r\n';
+test('completed synthesis returns without waiting for EOF or issuing another paid POST',async()=>{
+ const payload=event({request_id:'fixture',output:{sentence:{words:[word]}}})+event({output:{finish_reason:'stop',audio:{url:'https://example.com/voice.wav'}}});
+ let cancelled=false;
+ const bytes=new TextEncoder().encode(payload);
+ let index=0;
+ const stream=new ReadableStream({pull(controller){if(index<bytes.length)controller.enqueue(bytes.slice(index,index+=1));},cancel(){cancelled=true;}});
+ const fetchMock=spyOn(globalThis,'fetch').mockResolvedValue(new Response(stream));
+ try{
+  const result=await requestVoice('测试',{apiKey:'fixture',url:'https://example.com',model:'test',voice:'test',rate:1});
+  expect(result.words).toEqual([word]);expect(result.requestId).toBe('fixture');
+  expect(fetchMock).toHaveBeenCalledTimes(1);expect(cancelled).toBe(true);
+ }finally{fetchMock.mockRestore();}
+},2000);
+test('streaming parser rejects incomplete, erroneous and oversized results',async()=>{
+ await expect(readVoiceEvents(new Response(event({output:{sentence:{words:[word]}}})))).rejects.toThrow('不完整');
+ await expect(readVoiceEvents(new Response(event({code:'InvalidApiKey'})))).rejects.toThrow('InvalidApiKey');
+ await expect(readVoiceEvents(new Response('too large'),2)).rejects.toThrow('大小限制');
+ const invalid=event({output:{sentence:{words:[word,{...word,begin_index:3,begin_time:0,end_time:40}]}}})+event({output:{finish_reason:'stop',audio:{url:'https://example.com'}}});
+ await expect(readVoiceEvents(new Response(invalid))).rejects.toThrow('回退');
+});
 test('multiline SSE deduplicates timestamps and requires completed audio',()=>{
  const sentence={index:0,words:[word]};
  const data=event({output:{sentence}})+event({output:{sentence}})+event({output:{finish_reason:'stop',audio:{url:'https://example.com/audio.wav'}}});

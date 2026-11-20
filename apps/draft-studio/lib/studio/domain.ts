@@ -51,7 +51,14 @@ export function validateEvidence(repo: StudioRepository, raw: unknown, lookup?: 
   const versionId = `${ref.documentId}:${ref.documentVersion}`;
   const document = lookup ? lookup(versionId) : repo.get<DocumentVersion>("document_version", versionId)?.data;
   const paragraph = document?.paragraphs.find(item => item.id === ref.paragraphId);
-  if (!paragraph || !paragraph.text.includes(ref.quote)) throw new StudioError("INVALID_EVIDENCE", `引用不存在于指定原文版本和段落中：${ref.documentId}:${ref.documentVersion}/${ref.paragraphId}。${paragraph ? `该段原文开头：${JSON.stringify(paragraph.text.slice(0, 500))}。` : "该段落 ID 不存在。"}先 document_read 读取这个版本及段落，逐字复制连续原句（保留换行、标点和公式），不要改写引用或反复猜测。`, 422);
+  if (!paragraph || !paragraph.text.includes(ref.quote)) {
+    // Suggest only a unique whitespace-equivalent span; never silently alter evidence.
+    const words = ref.quote.trim().split(/\s+/u).filter(Boolean);
+    const pattern = words.map(word => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
+    const matches = paragraph && words.length ? [...paragraph.text.matchAll(new RegExp(pattern, "gu"))] : [];
+    const suggestion = matches.length === 1 ? matches[0][0] : undefined;
+    throw new StudioError("INVALID_EVIDENCE", `引用不存在于指定原文版本和段落中：${ref.documentId}:${ref.documentVersion}/${ref.paragraphId}。${suggestion ? `找到唯一空白差异的原文，请使用此逐字引用：${JSON.stringify(suggestion)}。` : paragraph ? `该段原文开头：${JSON.stringify(paragraph.text.slice(0, 500))}。` : "该段落 ID 不存在。"}先 document_read 读取这个版本及段落，逐字复制连续原句（保留换行、标点和公式），不要改写引用或反复猜测。`, 422, [{ path: "quote", code: "invalid_evidence", message: suggestion ? `请使用原文：${JSON.stringify(suggestion)}` : "引用必须与指定段落的连续原句逐字一致。" }]);
+  }
   if ((ref.start === undefined) !== (ref.end === undefined)) throw new StudioError("INVALID_EVIDENCE", "引用偏移必须成对提供。", 422);
   if (ref.start !== undefined && paragraph.text.slice(ref.start, ref.end) !== ref.quote) throw new StudioError("INVALID_EVIDENCE", "引用偏移与原句不一致。", 422);
   if (ref.page !== undefined && paragraph.page !== ref.page) throw new StudioError("INVALID_EVIDENCE", "引用页码不一致。", 422);

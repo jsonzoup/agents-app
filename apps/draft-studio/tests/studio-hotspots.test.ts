@@ -32,11 +32,12 @@ test("Shanghai 08/18 scheduling survives restart, disables and admits at most on
 
 test("real feed formats retain ranks and errors; non-AI headlines are excluded", async () => {
   const result = await collectHotBoards(new AbortController().signal, async (url: string) => {
+    if (url.includes('aihot.news')) return { url, bytes: Buffer.from(JSON.stringify({ items: [{ title: '新模型发布', rank: 3, links: { story: 'https://aihot.news/story/test-event' } }] })), contentType: 'application/json' };
     if (url.includes('gl=CN')) throw new Error('unreachable');
     const raw = url.includes('algolia') ? JSON.stringify({ hits: [{ title: "Gardening tips", url: "https://example.org/gardening" }, { title: "OpenAI releases AI agents", url: "https://example.org/ai", points: 123, num_comments: 45 }] }) : '<rss><channel><item><title>AI agents learn to work</title><link>https://example.org/news</link><pubDate>Mon, 02 Nov 2026 10:00:00 GMT</pubDate></item></channel></rss>';
     return { url, bytes: Buffer.from(raw), contentType: 'application/json' };
   });
-  expect(result.leads).toHaveLength(2); expect(result.leads[0].rank).toBe(2); expect(result.leads[0].points).toBe(123); expect(result.errors).toHaveLength(1);
+  expect(result.leads).toHaveLength(3); expect(result.leads[0].rank).toBe(3); expect(result.leads[0].points).toBeUndefined(); expect(result.leads[1].rank).toBe(2); expect(result.leads[1].points).toBe(123); expect(result.errors).toHaveLength(1);
 });
 
 test("reading stages originals; only useful quoted knowledge is archived, caps at three and rejects fabricated topics", async () => {
@@ -117,11 +118,35 @@ test('edited multiple daily times recalculate next run, survive reopen and trigg
   const slots=['2026-11-02T01:30:00Z','2026-11-02T10:00:00Z','2026-11-02T13:45:00Z'];
   for(const slot of slots){const at=Date.parse(slot);expect(f.h.tick(at-1)).toBeUndefined();const id=f.h.tick(at)!;expect(id).toBeDefined();expect(f.h.tick(at)).toBeUndefined();const run=f.repo.get('research',id)!;f.repo.put('research',id,{...run.data,status:'completed',finishedAt:slot},run.revision);}
   expect(f.count()).toBe(3);expect(f.h.settings().data.nextAt).toBe('2026-11-03T01:30:00.000Z');
-  for(const times of [[],['24:00'],Array(9).fill('08:00')])expect(()=>f.h.save({enabled:true,times},f.h.settings().revision,now)).toThrow();
+  for(const times of [[],['24:00'],Array(25).fill('08:00')])expect(()=>f.h.save({enabled:true,times},f.h.settings().revision,now)).toThrow();
  }finally{await f.close();}
 });
 
 
 test("independent hotspot tasks keep direction, schedule and run identities separate",async()=>{
  const f=await fixture();try {const now=Date.parse("2026-11-02T23:00:00Z");f.h.settings(now);const a=f.h.save({enabled:true,direction:"AI 教育",times:["08:00"],promotionThreshold:10},0,now,"education");const b=f.h.save({enabled:true,direction:"AI 医疗",times:["08:00"],promotionThreshold:10},0,now,"health");expect(a.data.direction).toBe("AI 教育");expect(b.data.direction).toBe("AI 医疗");f.h.tick(Date.parse("2026-11-03T00:00:00Z"));const first=f.repo.get<any>("hotspot_schedule","education")!,second=f.repo.get<any>("hotspot_schedule","health")!;expect(first.data.lastRunId).toBeTruthy();expect(second.data.lastRunId).toBeTruthy();expect(first.data.lastRunId).not.toBe(second.data.lastRunId);expect(f.repo.get("hotspot_run",first.data.lastRunId)?.data.direction).toBe("AI 教育");expect(f.h.run("again",Date.now(),"education").run.id).toBe(first.data.lastRunId); }finally{await f.close();}
+});
+
+
+test("global direction is explicit, old blank schedules migrate without changing timing, and blank saves are rejected", async()=>{
+ const f=await fixture();try{
+  const first=f.h.settings(Date.parse("2026-11-02T23:00:00Z"));expect(first.data.direction).toBe("AI 全局热点");
+  const old=f.repo.put("hotspot_schedule","default",{...first.data,direction:"",nextAt:"2026-11-03T10:00:00.000Z",lastRunId:"previous"},first.revision);
+  const migrated=f.h.settings();expect(migrated.data.direction).toBe("AI 全局热点");expect(migrated.data.nextAt).toBe(old.data.nextAt);expect(migrated.data.lastRunId).toBe("previous");
+  expect(()=>f.h.save({enabled:true,direction:"   ",times:["08:00"],promotionThreshold:10},migrated.revision)).toThrow();
+  const changed=f.h.save({enabled:true,direction:"AI 教育与产业",times:["08:00"],promotionThreshold:10},migrated.revision);expect(changed.data.direction).toBe("AI 教育与产业");
+ }finally{await f.close();}
+});
+
+
+test("hotspot schedules switch between interval and timezone-aware daily execution", async()=>{
+ const f=await fixture();try{
+  const now=Date.parse("2026-11-02T00:00:00Z"),old=f.h.settings(now);
+  const interval=f.h.save({enabled:true,direction:"AI 教育",mode:"interval",intervalHours:3,timeZone:"Asia/Shanghai",promotionThreshold:10},old.revision,now);
+  expect(interval.data.nextAt).toBe("2026-11-02T03:00:00.000Z");expect(f.h.tick(now+3*3600000)).toBe("run-1");
+  const after=f.h.settings();expect(after.data.nextAt).toBe("2026-11-02T06:00:00.000Z");
+  const unchanged=f.h.save({enabled:true,direction:"AI 产品",mode:"interval",intervalHours:3,timeZone:"Asia/Shanghai",promotionThreshold:10},after.revision,now+1000);expect(unchanged.data.nextAt).toBe(after.data.nextAt);
+  const daily=f.h.save({enabled:true,direction:"AI 产品",mode:"daily",times:["09:00"],timeZone:"UTC",promotionThreshold:10},unchanged.revision,now);expect(daily.data.nextAt).toBe("2026-11-02T09:00:00.000Z");
+  expect(()=>f.h.save({enabled:true,direction:"AI",mode:"interval",intervalHours:0,promotionThreshold:10},daily.revision,now)).toThrow();
+ }finally{await f.close();}
 });

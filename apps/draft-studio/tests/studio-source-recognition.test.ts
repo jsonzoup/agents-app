@@ -190,7 +190,9 @@ test("source hints remain in the durable queue, cancel independently and never c
     service.jobs.drain = async () => {};
     const first = service.recognizeSources([f.feed.id], "queued-hints").items[0], chat = f.repo.conversation("research", first.id);
     const initialRun = f.repo.get("research", first.id)!;
+    f.repo.consume(first.id,'sourceTrials',3,3);
     const hint = await service.submit(chat, "只抓技术博客，可从 RSS 找到正文入口。", "queued-hint");
+    expect(f.repo.usage(first.id)).toEqual([]);
     expect(hint?.data.state).toBe("queued");
     expect(f.repo.events(chat.id).some(event => event.kind === "harness.event")).toBe(false);
     const next = [...f.repo.scan<import("../lib/studio/repository").StudioJob>("job", { ownerId: first.id })].find(job => (job.data.input as any).intentId === hint!.id)!;

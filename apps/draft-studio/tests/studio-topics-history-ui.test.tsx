@@ -82,3 +82,27 @@ test("topic list opens the existing article instead of offering another creation
     expect(view.queryByRole("button", { name: /从这个选题开始/ })).toBeNull();
   } finally { cleanup(); globalThis.fetch = oldFetch; }
 });
+
+test("starting from a topic asks for outputs before creating and sends the selection", async () => {
+  const oldFetch = globalThis.fetch, writes: any[] = [];
+  history.replaceState(null, "", "/topics");
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/session")) return Response.json({ token: "test" });
+    if (url.endsWith("/generation-defaults")) return Response.json({ outputs: ["title", "text"] });
+    if (url.endsWith("/projects/start")) { writes.push(JSON.parse(String(init?.body))); return Response.json({ project: { id: "created" } }); }
+    if (new URL(url, "http://localhost").pathname.endsWith("/topics")) return Response.json({ items: [{ id: "topic", revision: 1, createdAt: "2026-11-08", data: { title: "待创作选题", thesis: "依据" } }], total: 1 });
+    return Response.json({ items: [], total: 0 });
+  }) as typeof fetch;
+  const view = render(<TopicsPage/>);
+  try {
+    await waitFor(() => expect(view.getByRole("button", { name: "从这个选题开始" })).toBeDefined());
+    fireEvent.click(view.getByRole("button", { name: "从这个选题开始" }));
+    await waitFor(() => expect((view.getByRole("checkbox", { name: "标题" }) as HTMLInputElement).checked).toBe(true));
+    expect(writes).toHaveLength(0);
+    fireEvent.click(view.getByRole("checkbox", { name: "横版视频与封面" }));
+    fireEvent.click(view.getByRole("button", { name: "交给小墨生成" }));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0].topicId).toBe("topic");
+    expect(writes[0].generation.outputs).toEqual(["title", "text", "video_landscape"]);
+  } finally { cleanup(); globalThis.fetch = oldFetch; }
+});

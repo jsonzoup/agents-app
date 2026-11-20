@@ -150,7 +150,7 @@ test("service capability catalog is actual, disabled MCP tools disappear, and ma
     await service.savePersona(catalog.profile.data, 0);
     const next = service.createProject("新作品", "article", "new"); expect(service.tools(next.conversation).web_search).toBeUndefined(); expect(service.tools(first.conversation).web_search).toBeDefined();
     const { conversation } = service.createSkillMaintenance("draft-studio-creator", "SKILL.md");
-    expect(Object.keys(service.tools(conversation)).sort()).toEqual(["skill_catalog", "skill_create", "skill_file_read", "skill_file_write"]);
+    expect(Object.keys(service.tools(conversation)).sort()).toEqual(["skill_catalog", "skill_create", "skill_file_read", "skill_file_write", "work_status_report"]);
     await service.submit(conversation, "请更新技能并新建技能", "maintain"); const runtime = await service.getRuntime(); await (await runtime.get(conversation)).agent.whenIdle();
     expect(service.persona.read("draft-studio-creator", "references/ai-rule.md").content).toContain("普通人");
     expect(service.persona.read("ai-created", "SKILL.md").content).toContain("按证据");

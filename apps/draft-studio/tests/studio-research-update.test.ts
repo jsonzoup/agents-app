@@ -6,6 +6,7 @@ import path from "node:path";
 import { StudioRepository } from "../lib/studio/repository";
 import { StudioService } from "../lib/studio/service";
 import { archiveDocument } from "../lib/studio/domain";
+import { toolFailure } from "../lib/studio/tool-errors";
 
 test("partial research updates preserve the hypothesis and evidence, require current revision, and reject incomplete creation", async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), "draft-question-update-")), repo = new StudioRepository(path.join(home, "db.sqlite")), service = new StudioService(home, repo);
@@ -21,7 +22,15 @@ test("partial research updates preserve the hypothesis and evidence, require cur
     const fullId = await tool.execute({ id: `${run.id}:q1`, status: "supported", expectedRevision: 2, idempotencyKey: "full-id" }, signal) as typeof first;
     expect(fullId.revision).toBe(3); expect(fullId.data.questionId).toBe("q1");
     await expect(tool.execute({ ...change, idempotencyKey: "stale" }, signal)).rejects.toThrow("currentRevision=3");
-    await expect(tool.execute(tool.schema.parse({ id: "q2", status: "exploring", expectedRevision: 0, idempotencyKey: "incomplete" }), signal)).rejects.toThrow("完整研究问题");
+    try {
+      await tool.execute(tool.schema.parse({ id: "q2", status: "exploring", expectedRevision: 0, idempotencyKey: "incomplete" }), signal);
+      throw new Error("expected validation failure");
+    } catch (error) {
+      const failure = toolFailure(error);
+      expect(failure.code).toBe("RESEARCH_QUESTION_INCOMPLETE");
+      expect(failure.issues.map(issue => issue.path)).toContain("falsification");
+      expect(failure.issues.map(issue => issue.path)).toContain("connectionReason");
+    }
     expect(repo.list("research_question", { equals: { ownerId: run.id } }).total).toBe(1);
     const {conclusion:_conclusion,status:_status,gaps:_gaps,supports:_supports,refutes:_refutes,...early}=input;
     const exploring=await tool.execute(tool.schema.parse({...early,id:'early',idempotencyKey:'early'}),signal) as typeof first;
@@ -45,7 +54,7 @@ test("brief patches preserve frozen evidence and explicit bounds, replay once, a
     expect((await tools.research_brief_read.execute({ id: first.id }, signal) as typeof first).revision).toBe(2);
     await expect(tools.research_patch.execute({ ...patch, idempotencyKey: "stale" }, signal)).rejects.toThrow("currentRevision=2");
     await expect(tools.research_patch.execute({ ...patch, brief: { supports: [{ ...ref, quote: "捏造引文" }] }, expectedRevision: 2, idempotencyKey: "bad-quote" }, signal)).rejects.toThrow("引用不存在");
-    await expect(tools.research_create.execute({ brief: { thesis: brief.thesis }, idempotencyKey: "incomplete" }, signal)).rejects.toThrow("brief");
+    expect((await tools.research_create.execute({ brief: { thesis: brief.thesis }, idempotencyKey: "incomplete" }, signal) as any).saved).toBe(false);
     const foreign = service.createResearch("其他独立研究不能读取此简报", "foreign");
     await expect(service.tools(foreign.conversation).research_brief_read.execute({ id: first.id }, signal)).rejects.toThrow("其他会话");
     await expect(service.tools(foreign.conversation).research_patch.execute({ ...patch, expectedRevision: 2 }, signal)).rejects.toThrow("来源简报只读");

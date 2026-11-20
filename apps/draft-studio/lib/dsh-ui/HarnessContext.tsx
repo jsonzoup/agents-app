@@ -40,7 +40,7 @@ export default function HarnessContext({ pressure, onCompact, running = false, c
       <div className={css.heading}><strong>上下文占用</strong><b>{context ? reading : "未知"}</b></div>
       <div className={css.bar}><span style={{ width: `${context?.percent ?? 0}%` }}/></div>
       <dl><div><dt>预计下次请求</dt><dd>{context ? `~${context.usedTokens.toLocaleString("zh-CN")} tokens` : "尚未获得度量"}</dd></div><div><dt>上下文工作窗口</dt><dd>{context ? `${context.contextWindow.toLocaleString("zh-CN")} tokens` : "未知"}</dd></div></dl>
-      <p>{compacting ? "正在压缩，完成后自动更新。" : "根据 Harness 计量投影计算，工作窗口用于触发压缩；实际请求用量可能不同。"}</p>
+      <p>{compacting ? "正在压缩，完成后自动更新。" : "上下文占用达到85%时自动压缩；为输出预留空间时可能提前触发。压缩后保留目标、约束和工作进度，原始记录仍可查看。"}</p>
       {refreshError && <p role="status">{refreshError}</p>}
       <button type="button" className={css.compact} disabled={busy || running || compacting} onClick={() => void compact()}>{busy || compacting ? "正在压缩上下文…" : running ? "任务结束后可压缩" : "压缩当前上下文"}</button>
       {error && <p role="alert">{error}</p>}

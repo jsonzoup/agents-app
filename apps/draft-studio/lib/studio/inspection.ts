@@ -16,6 +16,7 @@ export type InspectionImage = { mediaType: string; data: string; label: string }
 export async function inspectMedia(input: InspectionInput, context: JobContext, dependencies: {
   repo: StudioRepository; artifacts: StudioArtifacts; runtime: () => Promise<StudioRuntime>;
   bind: (conversation: Conversation, images: InspectionImage[]) => Promise<void>;
+  series?: unknown;
 }) {
   const { repo, artifacts } = dependencies;
   const existing = repo.get<{ projectId: string; contentRevision: number; writerSessionId: string; assets: { id: string; sha256: string }[]; stale: boolean; status: string }>("media_inspection", input.operationId);
@@ -29,7 +30,7 @@ export async function inspectMedia(input: InspectionInput, context: JobContext, 
   if (!project || project.revision !== input.contentRevision) throw new StudioError("VERSION_CONFLICT", "媒体审校输入已过期。", 422);
   const brief = typeof project.data.briefId === "string" && typeof project.data.briefRevision === "number" ? repo.version<{ supports: unknown[]; refutes: unknown[] }>("brief", project.data.briefId, project.data.briefRevision) : undefined;
   const allowedEvidence = [...(brief?.data.supports ?? []), ...(brief?.data.refutes ?? [])] as { documentId: string; documentVersion: number; paragraphId: string }[];
-  const frozen = { project, visual: repo.get("visual_spec", project.id), script: repo.get("video_script", project.id), scene: repo.get("scene", project.id), evidence: allowedEvidence };
+  const frozen = { project, series: dependencies.series, diagrams: input.assetIds.map(id => repo.get("diagram", id)?.data).filter(Boolean), visual: repo.get("visual_spec", project.id), script: repo.get("video_script", project.id), scene: repo.get("scene", project.id), evidence: allowedEvidence };
   const records = [], images: InspectionImage[] = [];
   if (new Set(input.assetIds).size !== input.assetIds.length || !input.assetIds.length || input.assetIds.length > 12) throw new StudioError("INSPECTION_LIMIT", "每次视觉检查需要 1–12 张不同的图片或真实提取帧。", 422);
   for (const id of input.assetIds) {
@@ -49,7 +50,7 @@ export async function inspectMedia(input: InspectionInput, context: JobContext, 
   try {
     context.signal.throwIfAborted();
     const attemptCursor = repo.cursor(conversation.id);
-    await runtime.prompt(conversation, "请独立检查本次提供的实际画面。", undefined, "chat", undefined, { kind: "media-review", version: 1, instructions: `你是独立视觉审校员，图片的实际像素随本请求传入。先真实加载 draft-studio-quality、grill-with-docs、grilling、domain-modeling、humanizer-zh。逐张检查可读性、中文用语、事实暗示、图文含义、版面溢出、遮挡、边缘裁切、无工作台品牌水印。对照冻结口播、视觉规格和证据，检查字幕与画面是否传递同一含义。分帧只证明这些画面，不能证明转场、动画连续性或完整视频。没有音频输入，绝不能声称听音。返回唯一 JSON：{"status":"passed|failed|incomplete","inspected":["实际查看的素材ID"],"issues":[],"limitations":[]}。issues 使用 id,severity,category,quote,locator,reason,evidence,fix,affected 字段，affected 必须包含素材ID。evidence 仅可使用冻结包中的原句引用，没有则 [] 并说明缺口。`, context: `冻结作品：${JSON.stringify(frozen)}；输入素材：${JSON.stringify(records)}` });
+    await runtime.prompt(conversation, "请独立检查本次提供的实际画面。", undefined, "chat", undefined, { kind: "media-review", version: 1, instructions: `你是独立视觉审校员，图片的实际像素随本请求传入。先真实加载 draft-studio-quality、grill-with-docs、grilling、domain-modeling、humanizer-zh。逐张检查可读性、中文用语、事实暗示、图文含义、版面溢出、遮挡、边缘裁切、无工作台品牌水印。若有结构化 diagrams，逐项核对实际画面的箭头方向、顺序、数量、符号、单位、数值及示意标识，核对其与正文解释的位置和含义。对照冻结系列策划、口播、视觉规格和证据，检查字幕与画面是否传递同一含义。分帧只证明这些画面，不能证明转场、动画连续性或完整视频。没有音频输入，绝不能声称听音。返回唯一 JSON：{"status":"passed|failed|incomplete","inspected":["实际查看的素材ID"],"issues":[],"limitations":[]}。issues 使用 id,severity,category,quote,locator,reason,evidence,fix,affected 字段，affected 必须包含素材ID。evidence 仅可使用冻结包中的原句引用，没有则 [] 并说明缺口。`, context: `冻结作品：${JSON.stringify(frozen)}；输入素材：${JSON.stringify(records)}` });
     const handle = await runtime.get(conversation); await handle.agent.whenIdle(); context.signal.throwIfAborted();
     await runtime.ctx.sessions.flush(handle.agent.session);
     const events = []; let cursor = attemptCursor;

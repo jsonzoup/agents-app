@@ -26,23 +26,16 @@ import path from "node:path";
 import type { Agent as HarnessAgent } from '@deepseek-ai/dsh-agent';
 import type { CompactionTrigger } from '@deepseek-ai/dsh-compaction';
 import {BlockAssembler,type Message,type ToolSchema} from '@deepseek-ai/dsh-llm';
+import { compactionRetryReady, studioCompactionConfig } from './compaction-policy';
 
 /** Keep native compaction and its durable contract; only throttle repeated
  * unsuccessful/non-converging automatic attempts at the application seam. */
 class StudioCompaction extends Compaction {
-  private attempts = new Map<string, { at: number; steps: number }>();
   override async compactIfNeeded(agent: HarnessAgent, trigger: CompactionTrigger, signal: AbortSignal) {
-    const id=String(agent.session.id), steps=agent.session.snapshotEvents().filter(e=>e.type==='step/end').length;
-    const history=agent.session.snapshotEvents(),last=history.findLast(event=>event.type==='compaction/start');
-    const old=this.attempts.get(id)??(last?{at:last.time,steps:history.filter(event=>event.type==='step/end'&&event.seq<last.seq).length}:undefined);
-    const lastEnd=last&&history.findLast(event=>event.type==='compaction/end'&&event.seq>last.seq);
-    const succeeded=lastEnd?.type==='compaction/end'&&!lastEnd.data.error;
-    // Failed summaries need a cooldown; successful checkpoints must not block
-    // normal pressure compaction for two minutes while paid context grows.
-    if(old && (succeeded ? steps-old.steps<3 : Date.now()-old.at<120000 || steps-old.steps<8)) return null;
-    const lastSeq=agent.session.snapshotEvents().at(-1)?.seq??0;
-    try { return await super.compactIfNeeded(agent,trigger,signal); }
-    finally { if(agent.session.snapshotEvents().some(event=>event.seq>lastSeq&&event.type==='compaction/start'))this.attempts.set(id,{at:Date.now(),steps}); }
+    // Overflow recovery has its own native bounded retry counter. A previous
+    // successful summary must never hide new pressure for another three steps.
+    if (trigger === 'pressure' && !compactionRetryReady(agent)) return null;
+    return super.compactIfNeeded(agent, trigger, signal);
   }
   /** DSH explicitly exposes this hook. Keep its balanced span selection,
    * transaction, shrink validation and replay; specialize only the checkpoint
@@ -87,6 +80,6 @@ export async function installHarness(ctx: Context, options: { home: string; skil
   // Only essential decisions reach the user; silence cannot stand in for one.
   await ctx.plugin(AskTool, { mode: "timed", timeout: -1 });
   await ctx.plugin(TokenMeter);
-  await ctx.plugin(StudioCompaction, { auto: true, ...options.compaction });
+  await ctx.plugin(StudioCompaction, { ...studioCompactionConfig, ...options.compaction });
 }
 export async function startHarness(ctx: Context) { await ctx.plugin(AgentLoop, { agents: [] }); }

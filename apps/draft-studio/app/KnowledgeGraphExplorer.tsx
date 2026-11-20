@@ -118,6 +118,7 @@ function clusterCenters(types: string[]): Map<string, { x: number; y: number }> 
 function simulateNetwork(
   entities: KnowledgeEntityHit[],
   relations: KnowledgeRelationHit[],
+  compact = false,
 ): Map<string, { x: number; y: number }> {
   const types = [...new Set(entities.map((entity) => entity.type))];
   const centers = clusterCenters(types);
@@ -136,7 +137,7 @@ function simulateNetwork(
       y: center.y + Math.sin(angle) * radius * 0.72,
       vx: 0,
       vy: 0,
-      radius: nodeRadius(entity),
+      radius: compact ? 7 : nodeRadius(entity),
     };
   });
   const byId = new Map(nodes.map((node) => [node.id, node]));
@@ -146,7 +147,7 @@ function simulateNetwork(
     return from && to ? [{ from, to }] : [];
   });
 
-  for (let iteration = 0; iteration < 190; iteration += 1) {
+  for (let iteration = 0; iteration < (entities.length > 80 ? 70 : 190); iteration += 1) {
     for (let left = 0; left < nodes.length; left += 1) {
       for (let right = left + 1; right < nodes.length; right += 1) {
         const a = nodes[left];
@@ -285,10 +286,11 @@ function buildPointedNodes(
   entities: KnowledgeEntityHit[],
   relations: KnowledgeRelationHit[],
   mode: LayoutMode,
+  compact = false,
 ): PointedNode[] {
   const positions =
     mode === "network"
-      ? simulateNetwork(entities, relations)
+      ? simulateNetwork(entities, relations, compact)
       : clusterLayout(entities);
   return entities.map((entity) => {
     const position = positions.get(entity.id) ?? {
@@ -299,7 +301,7 @@ function buildPointedNodes(
       ...entity,
       x: Math.max(82, Math.min(WIDTH - 82, position.x)),
       y: Math.max(78, Math.min(HEIGHT - 86, position.y)),
-      radius: nodeRadius(entity),
+      radius: compact ? Math.min(11, 4 + Math.sqrt(entity.degree + entity.sourceCount)) : nodeRadius(entity),
       color: colorForType(entity.type),
       labelWidth: labelWidth(entity.name),
     };
@@ -334,6 +336,8 @@ export default function KnowledgeGraphExplorer({
   selectedId,
   onSelect,
   onOpenSource,
+  showInspector = true,
+  onFocus,
 }: {
   entities: KnowledgeEntityHit[];
   relations: KnowledgeRelationHit[];
@@ -341,15 +345,18 @@ export default function KnowledgeGraphExplorer({
   selectedId: string;
   onSelect: (entityId: string) => void;
   onOpenSource: (source: KnowledgeSourceHit) => void;
+  showInspector?: boolean;
+  onFocus?: (entityId: string) => void;
 }) {
   const [layoutMode, setLayoutMode] = useState<LayoutMode>("network");
   const [nodes, setNodes] = useState<PointedNode[]>(() =>
-    buildPointedNodes(entities, relations, "network"),
+    buildPointedNodes(entities, relations, "network", !showInspector),
   );
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [activeType, setActiveType] = useState("");
   const [showEdgeLabels, setShowEdgeLabels] = useState(false);
+  const [showArrows, setShowArrows] = useState(true);
   const [hoveredId, setHoveredId] = useState("");
   const svgRef = useRef<SVGSVGElement>(null);
   const dragRef = useRef<{
@@ -367,11 +374,11 @@ export default function KnowledgeGraphExplorer({
   } | null>(null);
 
   useEffect(() => {
-    const next = buildPointedNodes(entities, relations, layoutMode);
+    const next = buildPointedNodes(entities, relations, layoutMode, !showInspector);
     setNodes(next);
     setZoom(1);
     setPan({ x: 0, y: 0 });
-  }, [entities, relations, layoutMode]);
+  }, [entities, relations, layoutMode, showInspector]);
 
   const nodeById = useMemo(
     () => new Map(nodes.map((node) => [node.id, node])),
@@ -530,12 +537,12 @@ export default function KnowledgeGraphExplorer({
     );
 
   return (
-    <section className={`knowledge-graph-stage ${layoutMode}`}>
+    <section className={`knowledge-graph-stage ${layoutMode} ${showInspector ? "" : "wiki-graph"}`}>
       <header className="knowledge-graph-stage-head">
         <div>
           <span>KNOWLEDGE TERRAIN</span>
-          <h3>证据关系图</h3>
-          <p>拖拽节点整理结构，滚轮缩放，点击节点聚焦一跳证据邻域。</p>
+          <h3>{showInspector ? "证据关系图" : "知识关系地图"}</h3>
+          <p>{showInspector ? "拖拽节点整理结构，滚轮缩放，点击节点聚焦一跳证据邻域。" : "单击阅读词条 · 双击展开邻居 · 拖拽平移 · 滚轮缩放"}</p>
         </div>
         <div className="knowledge-graph-kpis">
           <span>
@@ -567,11 +574,12 @@ export default function KnowledgeGraphExplorer({
           </button>
         </div>
         <div className="knowledge-graph-legend">
-          {types.slice(0, 8).map((type) => (
+          {types.map((type) => (
             <button
               type="button"
               key={type.type}
               className={activeType === type.type ? "active" : ""}
+              aria-pressed={activeType === type.type}
               onClick={() =>
                 setActiveType((current) =>
                   current === type.type ? "" : type.type,
@@ -585,6 +593,7 @@ export default function KnowledgeGraphExplorer({
           ))}
         </div>
         <div className="knowledge-graph-tools">
+          <button type="button" aria-label={showArrows ? "隐藏箭头" : "显示箭头"} onClick={() => setShowArrows(value => !value)}>{showArrows ? "→" : "—"}</button>
           <button
             type="button"
             aria-label={showEdgeLabels ? "隐藏关系标签" : "显示关系标签"}
@@ -612,7 +621,7 @@ export default function KnowledgeGraphExplorer({
           </button>
         </div>
       </div>
-      <div className="knowledge-graph-workbench">
+      <div className={`knowledge-graph-workbench ${showInspector ? "" : "no-inspector"}`}>
         <div className="knowledge-graph-viewport">
           <svg
             ref={svgRef}
@@ -641,15 +650,15 @@ export default function KnowledgeGraphExplorer({
               );
             }}
           >
-            <title id="knowledge-graph-title">Kuzu 知识实体关系图</title>
+            <title id="knowledge-graph-title">知识实体关系图</title>
             <desc id="knowledge-graph-desc">
               展示 {entities.length} 个实体和 {relations.length} 条关系，可拖拽、缩放并选择节点查看证据。
             </desc>
             <defs>
               <radialGradient id="knowledge-space" cx="50%" cy="42%" r="72%">
-                <stop offset="0%" stopColor="#18392b" />
-                <stop offset="58%" stopColor="#0e241a" />
-                <stop offset="100%" stopColor="#07120d" />
+                <stop offset="0%" stopColor={showInspector ? "#18392b" : "#ffffff"} />
+                <stop offset="58%" stopColor={showInspector ? "#0e241a" : "#fbfcfe"} />
+                <stop offset="100%" stopColor={showInspector ? "#07120d" : "#f4f7fa"} />
               </radialGradient>
               <pattern
                 id="knowledge-grid"
@@ -688,7 +697,7 @@ export default function KnowledgeGraphExplorer({
                 svgRef.current?.setPointerCapture(event.pointerId);
               }}
             />
-            <rect width={WIDTH} height={HEIGHT} fill="url(#knowledge-grid)" />
+            <rect width={WIDTH} height={HEIGHT} fill="url(#knowledge-grid)" pointerEvents="none" />
             <g transform={`translate(${pan.x} ${pan.y}) scale(${zoom})`}>
               {layoutMode === "clusters" &&
                 clusters.map((cluster) => (
@@ -732,7 +741,7 @@ export default function KnowledgeGraphExplorer({
                       key={`${relation.fromId}-${relation.toId}-${relation.predicate}`}
                       className={`knowledge-edge ${connected ? "connected" : "muted"} ${typeActive ? "" : "filtered"}`}
                     >
-                      <path d={path} markerEnd="url(#edge-arrow)" />
+                      <path d={path} markerEnd={showArrows ? "url(#edge-arrow)" : undefined} />
                       {labelVisible && (
                         <g className="knowledge-edge-label">
                           <rect
@@ -752,7 +761,7 @@ export default function KnowledgeGraphExplorer({
                 })}
               </g>
               <g className="knowledge-nodes">
-                {nodes.map((node) => {
+                {nodes.map((node, index) => {
                   const isSelected = selected?.id === node.id;
                   const isNeighbor = neighbors.has(node.id);
                   const matchesQuery =
@@ -770,7 +779,7 @@ export default function KnowledgeGraphExplorer({
                       role="button"
                       tabIndex={0}
                       aria-label={`${node.name}，${node.type}，${node.sourceCount} 份来源，${node.degree} 条关系`}
-                      className={`knowledge-node ${isSelected ? "selected" : ""} ${isNeighbor ? "neighbor" : ""} ${matchesQuery ? "query-match" : ""} ${dimmed ? "dimmed" : ""}`}
+                      className={`knowledge-node ${isSelected ? "selected" : ""} ${isNeighbor ? "neighbor" : ""} ${matchesQuery ? "query-match" : ""} ${dimmed ? "dimmed" : ""} ${!showInspector && nodes.length > 25 && index > 7 && !isSelected && !isNeighbor && !matchesQuery ? "hide-label" : ""}`}
                       transform={`translate(${node.x} ${node.y})`}
                       onPointerDown={(event) => {
                         event.stopPropagation();
@@ -790,6 +799,10 @@ export default function KnowledgeGraphExplorer({
                       onClick={(event) => {
                         event.stopPropagation();
                         onSelect(isSelected ? "" : node.id);
+                      }}
+                      onDoubleClick={(event) => {
+                        event.stopPropagation();
+                        onFocus?.(node.id);
                       }}
                       onKeyDown={(event) => {
                         if (event.key === "Enter" || event.key === " ") {
@@ -824,7 +837,7 @@ export default function KnowledgeGraphExplorer({
                       />
                       <text
                         className="knowledge-node-name"
-                        y="4"
+                        y={showInspector ? 4 : node.radius + 16}
                         textAnchor="middle"
                       >
                         {Array.from(node.name).length > 16
@@ -893,7 +906,7 @@ export default function KnowledgeGraphExplorer({
             滚轮缩放 · 空白处拖拽 · 节点可移动
           </div>
         </div>
-        <aside className="knowledge-graph-inspector">
+        {showInspector && <aside className="knowledge-graph-inspector">
           {selected ? (
             <>
               <div className="graph-inspector-eyebrow">
@@ -995,7 +1008,7 @@ export default function KnowledgeGraphExplorer({
               </div>
             </>
           )}
-        </aside>
+        </aside>}
       </div>
     </section>
   );

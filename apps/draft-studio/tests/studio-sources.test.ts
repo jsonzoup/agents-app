@@ -121,7 +121,7 @@ test("cancelled verification cannot archive a late result or leave source verify
 });
 
 test("all research candidates have versioned routing; course and conference indexes remain discovery only", async () => {
-  expect(sourceCatalog).toHaveLength(79);
+  expect(sourceCatalog).toHaveLength(81);
   for (const feed of sourceCatalog) {
     expect(feed.data.enabled).toBe(false);
     expect(sourceRules.some(rule => rule.category === feed.data.category)).toBe(true);

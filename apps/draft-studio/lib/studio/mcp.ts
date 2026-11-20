@@ -36,7 +36,7 @@ export async function handleStudioMcp(request: Request, service: StudioService):
       try {
         let result = modelToolResult(name,await tool.execute(args, extra.signal));
         const serialized=JSON.stringify(result);
-        if(serialized?.length>24000&&service.tools(conversation).artifact_read&&['web_read','document_read','project_read','research_brief_read','knowledge_search','source_discover','source_candidates','artifact_diff'].includes(name)){
+        if(serialized?.length>24000&&service.tools(conversation).artifact_read&&['aihot_query','web_read','document_read','project_read','research_brief_read','knowledge_search','source_discover','source_candidates','artifact_diff'].includes(name)){
           const artifactId=service.stages.captureResult(conversation.ownerType,conversation.ownerId,name,result);
           await service.stages.flush();
           result={artifactId,characters:serialized.length,partial:true,preview:serialized.slice(0,12000),nextAction:'完整工具结果已登记落盘；artifact_read 按行定位，或用原工具的段落/分页参数精读。未返回部分不算已读。'};

@@ -6,7 +6,9 @@ export function textDeliveryComplete(repo: StudioRepository, conversation: Conve
   const project = repo.get('project', conversation.ownerId);
   const edition = repo.list('delivery', { equals: { projectId: conversation.ownerId }, limit: 1 }).items[0];
   const cycle = repo.get('quality_cycle', conversation.ownerId);
-  const initialComplete = Boolean(edition?.data.status === 'draft' && edition.data.contentRevision === project?.revision && edition.data.contentHash === project?.data.contentHash && Array.isArray(edition.data.missingOutputs) && !edition.data.missingOutputs.length && ['passed','stopped'].includes(String(cycle?.data.status)));
+  // A passed review still needs an approved delivery. Saving an initial
+  // edition must leave the writer running so it can commit that delivery.
+  const initialComplete = Boolean(edition?.data.status === 'draft' && edition.data.contentRevision === project?.revision && edition.data.contentHash === project?.data.contentHash && Array.isArray(edition.data.missingOutputs) && !edition.data.missingOutputs.length && cycle?.data.status === 'stopped');
   const delivered = edition?.data.status === 'delivered' && edition.data.contentRevision === project?.revision && edition.data.contentHash === project?.data.contentHash;
   if (project?.data.status !== 'delivered' && !initialComplete && !delivered) return false;
   const completed = repo.db.prepare(`SELECT 1 FROM studio_events r WHERE r.conversation_id=? AND r.kind='harness.event'

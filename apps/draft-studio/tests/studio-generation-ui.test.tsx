@@ -23,10 +23,13 @@ test("generation selection asks only for content, supports image-only reruns and
   } finally { cleanup(); }
 });
 
-test("generation defaults include every non-video format and remember changes for each project", () => {
+test("generation defaults include every non-video format and remember changes for each project", async () => {
+  const old = globalThis.fetch;
+  globalThis.fetch = (async () => Response.json({ outputs: null })) as unknown as typeof fetch;
   window.localStorage.clear();
   let view = render(<GenerationDialog projectId="remember-a" onClose={() => {}} onSubmit={async () => {}}/>);
   try {
+    await waitFor(() => expect(view.getByRole("button", { name: "将当前选择保存为默认" }).hasAttribute("disabled")).toBe(false));
     const boxes = view.getAllByRole("checkbox") as HTMLInputElement[];
     expect(boxes).toHaveLength(14);
     expect(boxes.filter(box => box.checked)).toHaveLength(12);
@@ -35,14 +38,43 @@ test("generation defaults include every non-video format and remember changes fo
     fireEvent.click(view.getByRole("checkbox", { name: "横版视频与封面" }));
     view.unmount();
     view = render(<GenerationDialog projectId="remember-a" onClose={() => {}} onSubmit={async () => {}}/>);
+    await waitFor(() => expect(view.getByRole("button", { name: "将当前选择保存为默认" }).hasAttribute("disabled")).toBe(false));
     expect((view.getByRole("checkbox", { name: "贴图" }) as HTMLInputElement).checked).toBe(false);
     expect((view.getByRole("checkbox", { name: "横版视频与封面" }) as HTMLInputElement).checked).toBe(true);
     view.unmount();
     view = render(<GenerationDialog projectId="remember-b" savedOutputs={["title", "text"]} onClose={() => {}} onSubmit={async () => {}}/>);
+    await waitFor(() => expect(view.getByRole("button", { name: "将当前选择保存为默认" }).hasAttribute("disabled")).toBe(false));
     expect((view.getByRole("checkbox", { name: "贴图" }) as HTMLInputElement).checked).toBe(false);
     expect((view.getByRole("checkbox", { name: "纯文字正文" }) as HTMLInputElement).checked).toBe(true);
     expect((view.getAllByRole("checkbox") as HTMLInputElement[]).filter(box => box.checked)).toHaveLength(2);
-  } finally { cleanup(); window.localStorage.clear(); }
+  } finally { cleanup(); window.localStorage.clear(); globalThis.fetch = old; }
+});
+
+test("saved defaults apply across projects while single-item generation keeps its explicit selection", async () => {
+  const old = globalThis.fetch;
+  let stored: string[] | null = null;
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    if (input.endsWith("/session")) return Response.json({ token: "test" });
+    if (init?.method === "PUT") stored = JSON.parse(String(init.body)).outputs;
+    return Response.json({ outputs: stored });
+  }) as typeof fetch;
+  try {
+    let view = render(<GenerationDialog projectId="defaults-a" onClose={() => {}} onSubmit={async () => {}}/>);
+    await waitFor(() => expect(view.getByRole("button", { name: "将当前选择保存为默认" }).hasAttribute("disabled")).toBe(false));
+    for (const box of view.getAllByRole("checkbox") as HTMLInputElement[]) if (box.checked) fireEvent.click(box);
+    fireEvent.click(view.getByRole("checkbox", { name: "标题" }));
+    fireEvent.click(view.getByRole("checkbox", { name: "横版视频与封面" }));
+    fireEvent.click(view.getByRole("button", { name: "将当前选择保存为默认" }));
+    await waitFor(() => expect(stored).toEqual(["title", "video_landscape"]));
+    view.unmount();
+    view = render(<GenerationDialog projectId="defaults-b" savedOutputs={["text"]} onClose={() => {}} onSubmit={async () => {}}/>);
+    await waitFor(() => expect((view.getByRole("checkbox", { name: "横版视频与封面" }) as HTMLInputElement).checked).toBe(true));
+    expect((view.getAllByRole("checkbox") as HTMLInputElement[]).filter(box => box.checked)).toHaveLength(2);
+    view.unmount();
+    view = render(<GenerationDialog initialOutputs={["summary"]} onClose={() => {}} onSubmit={async () => {}}/>);
+    expect((view.getAllByRole("checkbox") as HTMLInputElement[]).filter(box => box.checked)).toHaveLength(1);
+    expect((view.getByRole("checkbox", { name: "摘要" }) as HTMLInputElement).checked).toBe(true);
+  } finally { cleanup(); window.localStorage.clear(); globalThis.fetch = old; }
 });
 test("images and movies render directly while ZIP files stay in optional downloads with separate pagination queries", async () => {
   const old = globalThis.fetch, requests: string[] = [];

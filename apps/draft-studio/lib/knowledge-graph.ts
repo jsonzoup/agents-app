@@ -300,7 +300,7 @@ async function sourcesForEntities(
   if (!entityIds.length) return attached;
   const result = await rows(
     connection,
-    `MATCH (s:Source)-[:MENTIONS]->(e:Entity) WHERE e.id IN ${idList(entityIds)} RETURN e.id AS entityId, s.id AS id, s.title AS title, s.url AS url, s.summary AS summary, s.category AS category ORDER BY s.publishedAt DESC LIMIT 80`,
+    `MATCH (s:Source)-[:MENTIONS]->(e:Entity) WHERE e.id IN ${idList(entityIds)} RETURN e.id AS entityId, s.id AS id, s.title AS title, s.url AS url, s.summary AS summary, s.category AS category ORDER BY s.publishedAt DESC`,
   );
   for (const row of result) {
     const entityId = String(row.entityId ?? "");

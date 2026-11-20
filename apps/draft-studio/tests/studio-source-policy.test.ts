@@ -9,8 +9,8 @@ import { StudioRepository } from "../lib/studio/repository";
 import { archiveDocument, digest } from "../lib/studio/domain";
 
 test("every registered source has exactly one explicit knowledge policy", () => {
-  expect(sourcePolicies).toHaveLength(79);
-  expect(new Set(sourcePolicies.map(policy => policy.id)).size).toBe(79);
+  expect(sourcePolicies).toHaveLength(81);
+  expect(new Set(sourcePolicies.map(policy => policy.id)).size).toBe(81);
   for (const source of sourceCatalog) {
     const policy = sourcePolicy(source.id)!; expect(policy).toBeDefined();
     expect(policy.method.length).toBeGreaterThan(2); expect(policy.collect.length).toBeGreaterThan(4);

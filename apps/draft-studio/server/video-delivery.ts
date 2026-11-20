@@ -58,12 +58,13 @@ export async function voiceDelivery(input: {
     // AAC has encoder priming per clip. Keep PCM until the entire timeline
     // is joined, otherwise nine short clips accumulate ~0.4s of AV drift.
     const clip = path.join(work, `delivery-${index}.mkv`);
-    const sourceEnd = sourceStart + scene.duration;
-    await command("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-i", input.movie, "-i", voice.file,
-      "-filter_complex_threads","2","-filter_complex", `[0:v]trim=start=${sourceStart}:end=${sourceEnd},setpts=(PTS-STARTPTS)*${target / scene.duration},fps=30,scale=${width}:${height},setsar=1,tpad=stop_mode=clone:stop_duration=1,trim=duration=${target},setpts=PTS-STARTPTS${captionPlan?`,setpts=PTS+${start}/TB,ass=filename=subtitles.ass:fontsdir=fonts,setpts=PTS-STARTPTS`:""}[v];[1:a]apad,atrim=duration=${target},asetpts=PTS-STARTPTS[a]`,
+    // Accurate input seeking decodes from the preceding keyframe, rather than
+    // decoding every earlier scene again. Transcoding discards preroll frames.
+    await command("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-ss", String(sourceStart), "-t", String(scene.duration), "-i", input.movie, "-i", voice.file,
+      "-filter_complex_threads","2","-filter_complex", `[0:v]trim=duration=${scene.duration},setpts=(PTS-STARTPTS)*${target / scene.duration},fps=30,scale=${width}:${height},setsar=1,tpad=stop_mode=clone:stop_duration=1,trim=duration=${target},setpts=PTS-STARTPTS${captionPlan?`,setpts=PTS+${start}/TB,ass=filename=subtitles.ass:fontsdir=fonts,setpts=PTS-STARTPTS`:""}[v];[1:a]apad,atrim=duration=${target},asetpts=PTS-STARTPTS[a]`,
       "-map", "[v]", "-map", "[a]", "-r","30","-vsync","cfr","-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ar", "24000", "-ac", "1", "-t", String(target), clip], work);
     timings.push({ id: scene.id, sourceStart, sourceDuration: scene.duration, start: finalStart, duration: target, speechDuration: duration, trailingPause: target - duration, model: voice.model, voice: voice.voice, rate: voice.rate, requestId: voice.requestId, audioFile: path.basename(voice.file), words: voice.words });
-    clips.push(clip); sourceStart = sourceEnd; finalStart += target;
+    clips.push(clip); sourceStart += scene.duration; finalStart += target;
   }
   const list = path.join(work, "delivery-clips.txt");
   // All filenames are generated locally; use relative names for a portable concat list.

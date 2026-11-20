@@ -4,6 +4,7 @@ const states: Record<string, { label: string; tone: Tone }> = {
   pending: { label: "待验证", tone: "pending" },
   verifying: { label: "验证中", tone: "running" },
   verified: { label: "正文已验证", tone: "success" },
+  connected: { label: "线索源 · 已接入", tone: "success" },
   rejected: { label: "已排除", tone: "excluded" },
   degraded: { label: "需重新检查", tone: "warning" },
   disabled: { label: "已停用", tone: "muted" },

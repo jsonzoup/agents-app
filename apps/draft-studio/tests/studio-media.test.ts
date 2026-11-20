@@ -67,6 +67,31 @@ test("image executor resumes a remote task without resubmission and preserves st
   } finally { await new Promise<void>(resolve => server.close(() => resolve())); repo.close(); await rm(home, { recursive: true, force: true }); }
 });
 
+test('image transport distinguishes unknown POST, invalid response and recoverable poll failure without leaking secrets',async()=>{
+ const home=await mkdtemp(path.join(tmpdir(),'draft-image-errors-')),repo=new StudioRepository(path.join(home,'db.sqlite'));
+ const original=globalThis.fetch;
+ try{
+  const settings=new StudioSettings(home);await settings.save({image:{apiKey:'private-key',model:'gpt-image-2',url:'https://fixture.example/v1/images/generations'}});
+  const media=new StudioMedia(repo,new StudioArtifacts(home,repo),settings);
+  const input={projectId:'p',sessionId:'draft-image-errors',contentRevision:1,prompt:'fixture',role:'illustration' as const,size:'1536x1024' as const};
+  let requests=0,submitting=0;
+  const context={signal:new AbortController().signal,submitting:()=>{submitting++;},checkpoint:()=>{}};
+  globalThis.fetch=(async()=>{requests++;throw new TypeError('private-key provider secret',{cause:{code:'ECONNRESET'}});}) as unknown as typeof fetch;
+  try{await media.image(input,context);throw new Error('expected');}catch(e){expect(e).toMatchObject({code:'IMAGE_PROVIDER_TRANSPORT'});expect(String(e)).not.toContain('private-key');expect(String(e)).toContain('ECONNRESET');}
+  expect(requests).toBe(1);expect(submitting).toBe(1);
+  globalThis.fetch=(async()=>new Response('<html>private-key proxy error</html>')) as unknown as typeof fetch;
+  await expect(media.image(input,context)).rejects.toMatchObject({code:'IMAGE_RESPONSE_INVALID'});
+  globalThis.fetch=(async()=>Response.json({error:{message:'private-key'}})) as unknown as typeof fetch;
+  await expect(media.image(input,context)).rejects.toMatchObject({code:'IMAGE_PROVIDER_REJECTED'});
+  const png=await sharp({create:{width:24,height:16,channels:3,background:'white'}}).png().toBuffer();requests=0;
+  globalThis.fetch=(async()=>{requests++;return requests===1?new Response('',{status:503}):Response.json({data:[{b64_json:png.toString('base64')}]});}) as unknown as typeof fetch;
+  const restored=await media.image(input,{...context,remoteId:'existing-task',submitting:()=>{throw new Error('must not submit');}});
+  expect(restored.assetId).toBeTruthy();expect(requests).toBe(2);
+  globalThis.fetch=(async()=>Response.json({data:[{b64_json:Buffer.from('not an image').toString('base64')}]})) as unknown as typeof fetch;
+  await expect(media.image(input,context)).rejects.toMatchObject({code:'INVALID_IMAGE'});
+ }finally{globalThis.fetch=original;repo.close();await rm(home,{recursive:true,force:true});}
+});
+
 test("in-flight image becomes stale when its visual specification changes without a text edit", async () => {
   const home = await mkdtemp(path.join(tmpdir(), "draft-image-spec-")), repo = new StudioRepository(path.join(home, "db.sqlite"));
   const png = await sharp({ create: { width: 16, height: 16, channels: 3, background: "white" } }).png().toBuffer();
@@ -169,9 +194,9 @@ test("landscape cover is saved as a wide account-feed crop without changing othe
     const result=await media.image({projectId:"p",sessionId:"draft-cover-ratio",contentRevision:1,prompt:"为文章绘制宽幅封面",role:"cover",format:"cover_landscape",size:"1536x1024"},{signal:new AbortController().signal,submitting:()=>{},checkpoint:()=>{}});
     const meta=await sharp((await assets.read(result.assetId)).bytes).metadata();
     expect(meta.width).toBe(600);expect(meta.height).toBe(255);expect(prompt).toContain("中央");
-    for (const [format,height] of [["cover_toutiao",255],["cover_toutiao_list",400]] as const) {
+    for (const [format,width,height] of [["cover_toutiao",513,400],["cover_toutiao_list",600,400]] as const) {
       const next=await media.image({projectId:"p",sessionId:`draft-${format.replaceAll("_","-")}`,contentRevision:1,prompt:"为文章绘制封面",role:"cover",format,size:"1536x1024"},{signal:new AbortController().signal,submitting:()=>{},checkpoint:()=>{}});
-      const actual=await sharp((await assets.read(next.assetId)).bytes).metadata();expect(actual.width).toBe(600);expect(actual.height).toBe(height);
+      const actual=await sharp((await assets.read(next.assetId)).bytes).metadata();expect(actual.width).toBe(width);expect(actual.height).toBe(height); if (format === "cover_toutiao") expect(prompt).toContain("839:654");
     }
   } finally {await new Promise<void>(resolve=>server.close(()=>resolve()));repo.close();await rm(home,{recursive:true,force:true});}
 });

@@ -47,9 +47,9 @@ test('time-first guidance uses elapsed time; cumulative usage and request counts
  const home=await mkdtemp(path.join(tmpdir(),'studio-budget-guidance-')),repo=new StudioRepository(path.join(home,'db.sqlite'));
  try{
   const c=repo.conversation('research','r'),b=new StudioExecutionBudget(repo);b.start(c);
-  expect(b.guidance(c)).not.toContain('现在进入交付收尾');
+  expect(b.guidance(c)).not.toContain('现在进入交付收尾'); const stableGuidance=b.guidance(c);
   const entry=repo.get('execution_budget',c.id)!;repo.put('execution_budget',c.id,{...entry.data,reservedTokens:340000,requests:20},entry.revision);
-  expect(b.guidance(c)).not.toContain('现在进入交付收尾');expect(b.guidance(c)).toContain('仅统计');
+  expect(b.guidance(c)).not.toContain('现在进入交付收尾');expect(b.guidance(c)).toContain('仅统计');expect(b.guidance(c)).toBe(stableGuidance);
   const last=repo.get('execution_budget',c.id)!;repo.put('execution_budget',c.id,{...last.data,requests:45},last.revision);
   expect(b.reserve(c,2000000,8192)).toBeDefined();expect(b.status(c)?.reason).toBeUndefined();
   const timed=repo.get('execution_budget',c.id)!;repo.put('execution_budget',c.id,{...timed.data,softDeadline:new Date(Date.now()-1).toISOString()},timed.revision);

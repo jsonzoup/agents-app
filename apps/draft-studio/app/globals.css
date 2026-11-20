@@ -5213,6 +5213,8 @@ button:disabled {
   grid-template-columns: minmax(0, 1fr) 272px;
   min-height: 520px;
 }
+.knowledge-graph-workbench.no-inspector { display: block; }
+.knowledge-graph-workbench.no-inspector .knowledge-graph-viewport > svg { min-height: 560px; }
 .knowledge-graph-viewport {
   position: relative;
   min-width: 0;

@@ -33,6 +33,7 @@ test('scene save accepts a board without code, respects script revision and prep
   const {project,conversation}=service.createProject('fixture','article','create'),tools=service.tools(conversation),signal=new AbortController().signal;
   seedEditorial(service,project.id);
   repo.put('video_script',project.id,{...narrative(board.scenes.map(s=>({id:s.id,narration:'测试口播',duration:12}))),contentRevision:project.revision,stale:false},0);
+  await expect(tools.video_render_submit.execute({spec:{orientation:'portrait'},expectedRevision:1,sectionRevision:0,idempotencyKey:'missing-board'},signal)).rejects.toThrow('尚未保存画面分镜');
   const args={value:{orientation:'portrait',renderer:'storyboard',storyboard:board},expectedRevision:0,expectedContentRevision:1,idempotencyKey:'board'};
   await tools.scene_save.execute(args,signal);
   expect(repo.get('scene_variant',`${project.id}:portrait`)?.data.renderer).toBe('storyboard');
@@ -52,6 +53,24 @@ test('storyboard rendering resumes verified scenes but never trusts a corrupted 
   calls.length=0;await renderStoryboard(input);expect(calls).toHaveLength(1);
   await writeFile(path.join(work,'board-0.mp4'),'broken');calls.length=0;await renderStoryboard(input);expect(calls).toHaveLength(2);
  }finally{await rm(work,{recursive:true,force:true});}
+});
+
+test('alternating directions exposes render revisions and does not invalidate an unchanged direction',async()=>{
+ const home=await mkdtemp(path.join(tmpdir(),'studio-direction-revisions-')),repo=new StudioRepository(path.join(home,'db.sqlite')),service=new StudioService(home,repo);
+ try{
+  const {project,conversation}=service.createProject('fixture','article','create'),tools=service.tools(conversation),signal=new AbortController().signal;
+  seedEditorial(service,project.id);
+  repo.put('video_script',project.id,{...narrative(board.scenes.map(s=>({id:s.id,narration:'测试口播',duration:12}))),contentRevision:project.revision,stale:false},0);
+  const save=(orientation:string,revision:number,key:string)=>tools.scene_save.execute({value:{orientation,renderer:'storyboard',storyboard:board},expectedRevision:revision,expectedContentRevision:1,idempotencyKey:key},signal) as Promise<any>;
+  expect(await save('portrait',0,'p')).toMatchObject({revision:1,sectionRevision:1,contentRevision:1,orientation:'portrait'});
+  expect(await save('landscape',1,'l')).toMatchObject({revision:2,sectionRevision:1,orientation:'landscape'});
+  const movie=await service.artifacts.save({ownerType:'project',ownerId:project.id,sourceRevision:1,bytes:Buffer.from('movie'),role:'video',format:'video_portrait',mime:'video/mp4',extension:'mp4',title:'fixture'});
+  expect(await save('portrait',2,'p-again')).toMatchObject({revision:3,sectionRevision:1});
+  expect(repo.get('asset',movie.id)?.data.stale).not.toBe(true);
+  expect(await save('portrait',3,'noop')).toMatchObject({revision:3,sectionRevision:1});
+  const prep=await service.prepareVideo(project.id,'portrait');expect(prep.sectionRevision).toBe(1);
+  await expect(tools.video_render_submit.execute({spec:{orientation:'portrait'},expectedRevision:1,sectionRevision:3,idempotencyKey:'wrong-global'},signal)).rejects.toThrow('方向场景');
+ }finally{await service.close();repo.close();await rm(home,{recursive:true,force:true});}
 });
 test('covers unblock video before a queued illustration batch without starving speech',async()=>{
  const home=await mkdtemp(path.join(tmpdir(),'studio-cover-priority-')),repo=new StudioRepository(path.join(home,'db.sqlite'));

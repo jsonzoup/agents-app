@@ -2,7 +2,7 @@ import { StudioRepository } from "./repository";
 import type { DocumentVersion, EvidenceRef } from "./domain";
 import { knowledgeTerms } from "./knowledge-terms";
 
-export type KnowledgeHit = EvidenceRef & { title: string; url: string; independenceKey: string; score: number; modes: string[] };
+export type KnowledgeHit = EvidenceRef & { title: string; url: string; independenceKey: string; score: number; modes: string[]; latestVersion: number; isLatest: boolean; fetchedAt: string; publishedAt?: string; modifiedAt?: string };
 export type KnowledgeBackend = { name: string; search(query: string, signal?: AbortSignal): Promise<{ references: { documentId: string; documentVersion: number; paragraphId?: string }[]; warnings?: string[] }> };
 /** Rebuildable paragraph projection. Original documents remain authoritative. */
 export class StudioKnowledge {
@@ -55,7 +55,8 @@ export class StudioKnowledge {
       const paragraph = document?.paragraphs.find(item => item.id === paragraphId); if (!document || !paragraph) return;
       const id = `${documentId}:${version}:${paragraphId}`, existing = candidates.get(id);
       if (existing) { if (!existing.modes.includes(mode)) { existing.modes.push(mode); existing.score += score; } return; }
-      candidates.set(id, { documentId, documentVersion: version, paragraphId, quote: paragraph.text, page: paragraph.page, title: document.title, url: document.url, independenceKey: document.independenceKey, score, modes: [mode] });
+      const latestVersion = this.repo.get<{latest: number}>("document", documentId)?.data.latest ?? version;
+      candidates.set(id, { documentId, documentVersion: version, paragraphId, quote: paragraph.text, page: paragraph.page, title: document.title, url: document.url, independenceKey: document.independenceKey, score, modes: [mode], latestVersion, isLatest: version === latestVersion, fetchedAt: document.fetchedAt, publishedAt: document.publishedAt, modifiedAt: document.modifiedAt });
     };
     const full = terms.filter(term => term.length >= 3), short = terms.filter(term => term.length < 3);
     if (full.length) {

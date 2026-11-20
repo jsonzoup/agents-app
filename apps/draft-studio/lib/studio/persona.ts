@@ -16,7 +16,7 @@ export const skillNameSchema = z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).ma
 const selection = z.object({ skills: z.array(skillNameSchema).max(300), tools: z.array(z.string().regex(/^[a-z][a-z0-9_]*$/).max(100)).max(200) }).strict();
 export const personaSchema = z.object({ systemPrompt: z.string().trim().min(1).max(30000), areas: z.object(Object.fromEntries(areas.map(area => [area, selection])) as Record<CapabilityArea, typeof selection>).strict() }).strict();
 export type Persona = z.infer<typeof personaSchema>;
-export type PersonaBinding = { editorialVersion?: string; revision: number; area: CapabilityArea; systemPrompt: string; skills: string[]; tools: string[]; workflowVersion?:string; root: string; hashes: Record<string, string> };
+export type PersonaBinding = { editorialVersion?: string; revision: number; area: CapabilityArea; systemPrompt: string; skills: string[]; tools: string[]; workflowVersion?:string; sourceToolsVersion?:string; root: string; hashes: Record<string, string> };
 export type SkillInfo = { name: string; description: string; hash: string; files: { path: string; bytes: number; editable: boolean }[]; error?: string };
 const textExtension = /(?:\.(?:md|txt|json|ya?ml|py|js|mjs|ts|tsx|css|html|csv|svg|toml|xml)|(?:^|\/)(?:LICENSE(?:\.txt)?|NOTICE))$/i;
 export const isTextFile = (file: string) => textExtension.test(file);
@@ -25,7 +25,7 @@ export function toolArea(name: string): CapabilityArea {
   if (name.startsWith("skill_") && name !== "skill_resource_read") return "maintenance";
   if (/^(source_inspect|source_rule_|source_recognition_)/.test(name)) return "sources";
   if (/^(research_|topic_|hotspot_|project_create)/.test(name)) return "research";
-  if (/^(editorial_|creative_brief_|article_|composition_|channel_|project_evidence_)/.test(name)) return "writing";
+  if (/^(editorial_|creative_brief_|article_|composition_|channel_|project_evidence_|series_memory_)/.test(name)) return "writing";
   if (/^(image_|asset_|voice_|video_|visual_|scene_|media_)/.test(name)) return "media";
   if (/^(quality_|review_|delivery_)/.test(name)) return "quality";
   return "common";
@@ -175,6 +175,33 @@ export class StudioPersona {
   }
   /** One-time additive migration. Later user opt-outs remain authoritative. */
   enableNewHotspotTools() {
+    if (!this.repo.get("assistant_migration", "wiki-read-v1")) this.repo.transaction(() => {
+      const saved = this.repo.get<Persona>("assistant_persona", "xiaomo");
+      if (saved) {
+        const value = structuredClone(saved.data);
+        if (Object.values(value.areas).some(area => area.tools.includes("knowledge_search"))) value.areas.common.tools = [...new Set([...value.areas.common.tools, "knowledge_wiki_read"])];
+        this.repo.put("assistant_persona", "xiaomo", value, saved.revision);
+      }
+      this.repo.put("assistant_migration", "wiki-read-v1", { applied: true }, 0);
+    });
+    if (!this.repo.get("assistant_migration", "series-learning-v1")) this.repo.transaction(() => {
+      const saved = this.repo.get<Persona>("assistant_persona", "xiaomo");
+      if (saved) {
+        const value = structuredClone(saved.data), tools = Object.values(value.areas).flatMap(area => area.tools);
+        if (tools.includes("article_save")) value.areas.writing.tools = [...new Set([...value.areas.writing.tools, "series_memory_save"])];
+        if (tools.includes("image_submit") || tools.includes("image_generate_submit")) value.areas.media.tools = [...new Set([...value.areas.media.tools, "image_diagram_save"])];
+        this.repo.put("assistant_persona", "xiaomo", value, saved.revision);
+      }
+      this.repo.put("assistant_migration", "series-learning-v1", { applied: true }, 0);
+    });
+    if (!this.repo.get("assistant_migration", "aihot-v1")) this.repo.transaction(() => {
+      this.ensure();
+      const seed = this.repo.get<{ names: string[] }>("assistant_skill_seed", "xiaomo");
+      if (seed) this.repo.put("assistant_skill_seed", "xiaomo", { names: [...new Set([...seed.data.names, "draft-studio-aihot"])] }, seed.revision);
+      const saved = this.repo.get<Persona>("assistant_persona", "xiaomo");
+      if (saved) { const value = structuredClone(saved.data); value.areas.common.skills = [...new Set([...value.areas.common.skills, "draft-studio-aihot"])]; value.areas.common.tools = [...new Set([...value.areas.common.tools, "aihot_query"])]; this.repo.put("assistant_persona", "xiaomo", value, saved.revision); }
+      this.repo.put("assistant_migration", "aihot-v1", { applied: true }, 0);
+    });
     if(!this.repo.get("assistant_migration","editorial-v2"))this.repo.transaction(()=>{
       this.ensure();
       const seed=this.repo.get<{names:string[]}>("assistant_skill_seed","xiaomo");
@@ -231,7 +258,7 @@ export class StudioPersona {
     return this.repo.put("assistant_persona", "xiaomo", value, expectedRevision);
   }
   bind(conversation: Conversation, area: CapabilityArea, toolNames: string[]): PersonaBinding {
-    const previous = this.repo.get<PersonaBinding>("assistant_binding", conversation.id); if (previous) { this.checkSnapshot(previous.data); if(previous.data.editorialVersion===EDITORIAL_VERSION&&previous.data.workflowVersion==='workflow-v3')return previous.data; if(!this.repo.get("assistant_binding_history",conversation.id))this.repo.put("assistant_binding_history",conversation.id,previous.data,0); }
+    const previous = this.repo.get<PersonaBinding>("assistant_binding", conversation.id); if (previous) { this.checkSnapshot(previous.data); if(previous.data.editorialVersion===EDITORIAL_VERSION&&previous.data.workflowVersion==='workflow-v3'&&(previous.data.sourceToolsVersion==='aihot-v1'||conversation.ownerId.startsWith('review:')))return previous.data; if(!this.repo.get("assistant_binding_history",conversation.id))this.repo.put("assistant_binding_history",conversation.id,previous.data,0); }
     const current = this.current(toolNames), related: CapabilityArea[] = area === "writing" ? ["common", "writing", "research", "media", "quality"] : area === "quality" || area === "research" ? ["common", "quality", "research", "writing"] : ["common", area];
     const selected = [...new Set(related)], skills = [...new Set([...selected.flatMap(key => current.data.areas[key].skills),"draft-studio-editorial-v2",...(area==='maintenance'||area==='sources'?[]:["draft-studio-workflow-v3"])])], tools = [...new Set([...selected.flatMap(key => current.data.areas[key].tools),...toolNames.filter(name=>name.startsWith("editorial_") || name === "source_nominate" && current.data.areas.common.tools.includes("web_read"))])];
     // A maintenance agent cannot enable broader tools or edit its frozen input.
@@ -247,7 +274,7 @@ export class StudioPersona {
       }
     }
     if(tools.includes("article_save")&&tools.includes("creative_brief_save"))tools.push("article_commit");
-    const value = { workflowVersion:'workflow-v3', editorialVersion:EDITORIAL_VERSION, revision: current.revision, area, systemPrompt: current.data.systemPrompt, skills, tools:tools.filter(name=>!retiredModelTools.has(name)), root: path.relative(this.home, root).replaceAll("\\", "/"), hashes };
+    const value = { sourceToolsVersion:'aihot-v1', workflowVersion:'workflow-v3', editorialVersion:EDITORIAL_VERSION, revision: current.revision, area, systemPrompt: current.data.systemPrompt, skills, tools:tools.filter(name=>!retiredModelTools.has(name)), root: path.relative(this.home, root).replaceAll("\\", "/"), hashes };
     this.repo.put("assistant_binding", conversation.id, value, previous?.revision??0); return value;
   }
   checkSnapshot(binding: PersonaBinding) {

@@ -1,10 +1,12 @@
 import type {TaskPrompt} from './task-prompt';
 import { editorialInstructions } from "./editorial-contract";
+import { editorialQualityInstructions } from "./editorial-quality";
 import { z } from "zod";
 import { StudioRepository, StudioError, type Conversation } from "./repository";
 import { digest, topicGate, type ResearchBrief, type EvidenceRef, type DocumentVersion } from "./domain";
 import type { StudioRuntime } from "./runtime";
 import type { JobContext } from "./jobs";
+import { topicReviewSkills } from "./review-skills";
 
 export type TopicReviewInput = { briefId: string; briefRevision: number; writerSessionId: string; operationId: string; ownerId: string };
 export const topicReviewDecisionSchema = z.object({ decision: z.enum(["accepted", "needs_research", "rejected"]), explanationBenefit: z.boolean(), readerRelevance: z.boolean(), evidenceSupportsThesis: z.boolean(), causalityBounded: z.boolean(), titles: z.array(z.object({ accurate: z.boolean(), reason: z.string().min(5) })).length(3), reasons: z.array(z.string().min(5)).min(1), improvements: z.array(z.string()) }).strict();
@@ -42,7 +44,7 @@ export async function reviewResearch(input: TopicReviewInput, context: JobContex
   const cancel = () => { void runtime.cancel(conversation).catch(() => undefined); }; context.signal.addEventListener("abort", cancel, { once: true });
   try {
     context.signal.throwIfAborted();
-    const reviewTask:TaskPrompt = { kind: "research-review", version: 1, instructions: editorialInstructions + `实际加载 draft-studio-editorial-v2。核对交接中的事实、推断、模拟和亲历归属，横纵比较按研究问题是否需要判断，不能强制空泛填表。你是独立选题审校员，不是研究作者。实际加载 draft-studio-research、draft-studio-editorial、draft-studio-quality、grill-with-docs、grilling、domain-modeling、humanizer-zh。技能加载互不依赖，一次并列调用，不逐个模型往返。自行质询，不向人提问或等待确认。仅据冻结简报及原句判断。可 evidence_read 读取冻结段落，不够上下文时不得断言原文没有。阶段完成可 review_checkpoint_save 保存发现及未完成项，不代表通过。普通人读后应能理解一个现实处境、机制或选择；参数罗列、发布摘要、牵强共现、制造焦虑、没有解释收益和证据外推必须拒绝或补研，不能只凭字数或文采通过。核对三个标题是否准确、归属和时间边界有无夸大。official_announcement只审当前官方公开案例，官方自述须明确归属，不要求第二来源证明官方说过什么。未比较替代方案、未独立复现且没有对此作结论时属于bounds，不要求为此新增gaps；若当前论点确有外推则必须收窄或补证。refutes可为空，禁止为填反证栏强加无关研究。改进仅列阻塞当前论点或标题通过的具体问题，可选延伸不作为修复要求。最后调用 topic_review_result_submit 原生工具提交结构化结论，不要用自由文本 JSON 代替工具。结构说明：{"decision":"accepted|needs_research|rejected","explanationBenefit":true,"readerRelevance":true,"evidenceSupportsThesis":true,"causalityBounded":true,"titles":[{"accurate":true,"reason":"具体理由至少五字"},{"accurate":true,"reason":"具体理由至少五字"},{"accurate":true,"reason":"具体理由至少五字"}],"reasons":["具体判断理由"],"improvements":[]}。`, context: modelContext };
+    const reviewTask:TaskPrompt = { kind: "research-review", version: 1, instructions: editorialInstructions + editorialQualityInstructions + `实际加载 draft-studio-editorial-v2。核对交接中的事实、推断、模拟和亲历归属，横纵比较按研究问题是否需要判断，不能强制空泛填表。你是独立选题审校员，不是研究作者。先用原生 skill 工具实际加载 draft-studio-editorial-v2、draft-studio-research、draft-studio-editorial、draft-studio-quality、grill-with-docs、grilling、domain-modeling、humanizer-zh。技能加载互不依赖，一次并列调用，不逐个模型往返。自行质询，不向人提问或等待确认。仅据冻结简报及原句判断。可 evidence_read 读取冻结段落，不够上下文时不得断言原文没有。阶段完成可 review_checkpoint_save 保存发现及未完成项，不代表通过。普通人读后应能理解一个现实处境、机制或选择；参数罗列、发布摘要、牵强共现、制造焦虑、没有解释收益和证据外推必须拒绝或补研，不能只凭字数或文采通过。核对三个标题是否准确、归属和时间边界有无夸大。official_announcement只审当前官方公开案例，官方自述须明确归属，不要求第二来源证明官方说过什么。未比较替代方案、未独立复现且没有对此作结论时属于bounds，不要求为此新增gaps；若当前论点确有外推则必须收窄或补证。refutes可为空，禁止为填反证栏强加无关研究。改进仅列阻塞当前论点或标题通过的具体问题，可选延伸不作为修复要求。最后调用 topic_review_result_submit 原生工具提交结构化结论，不要用自由文本 JSON 代替工具。结构说明：{"decision":"accepted|needs_research|rejected","explanationBenefit":true,"readerRelevance":true,"evidenceSupportsThesis":true,"causalityBounded":true,"titles":[{"accurate":true,"reason":"具体理由至少五字"},{"accurate":true,"reason":"具体理由至少五字"},{"accurate":true,"reason":"具体理由至少五字"}],"reasons":["具体判断理由"],"improvements":[]}。`, context: modelContext };
     await runtime.prompt(conversation, "请独立审校这份研究简报、证据与选题标题。", undefined, "chat", undefined, reviewTask);
     const handle = await runtime.get(conversation); await handle.agent.whenIdle(); context.signal.throwIfAborted(); await runtime.ctx.sessions.flush(handle.agent.session);
     const events = []; let cursor = 0;
@@ -59,10 +61,10 @@ export async function reviewResearch(input: TopicReviewInput, context: JobContex
     let decoded: unknown = repo.get("topic_review_submission", conversation.id)?.data;
     if(!decoded)throw new StudioError("REVIEW_RESPONSE_INVALID","选题审校没有调用结构化工具提交，原回答已保存，未放行。",422);
     const parsed = topicReviewDecisionSchema.safeParse(decoded);
-    if (!parsed.success) throw new StudioError("REVIEW_RESPONSE_INVALID", "选题审校结构无效，原回答已保存，未放行。", 422);
+    if (!parsed.success) throw new StudioError("REVIEW_RESPONSE_INVALID", "选题审校结构无效，原回答已保存，未放行。", 422, parsed.error.issues.map(issue => ({ path: issue.path.join(".") || "$", code: issue.code, message: issue.message })));
     const result = parsed.data;
     const loads = events.filter(event => event.kind === "skill.loaded").map(event => { const data = event.data as { value: { name: string; content: string } }; return { name: data.value.name, hash: digest(data.value.content) }; });
-    for (const required of ["draft-studio-editorial-v2", "draft-studio-research", "draft-studio-editorial", "draft-studio-quality", "grill-with-docs", "grilling", "domain-modeling", "humanizer-zh"]) if (!loads.some(load => load.name === required)) throw new StudioError("SKILL_NOT_LOADED", `选题独立审校没有实际加载 ${required}。`, 422);
+    for (const required of topicReviewSkills) if (!loads.some(load => load.name === required)) throw new StudioError("SKILL_NOT_LOADED", `选题独立审校没有实际加载 ${required}。`, 422);
     return repo.put<TopicReview>("topic_review", input.operationId, { ...resolveTopicReview(result, gate), briefId: brief.id, briefRevision: brief.revision, briefHash: digest(brief.data), ownerId: input.ownerId, writerSessionId: input.writerSessionId, reviewerSessionId: conversation.sessionId, skillLoads: loads }, 0);
   } catch (error) {
     if(!repo.get('topic_review_incomplete',input.operationId))repo.put('topic_review_incomplete',input.operationId,{ownerType:'research',ownerId:input.ownerId,briefId:brief.id,briefRevision:brief.revision,status:'incomplete',checkpoint:repo.get('review_checkpoint',conversation.id)?.data,reason:deadline.aborted?'stage_timeout':context.signal.aborted?'cancelled':repo.get('review_stop',conversation.id)?.data.reason??'protocol_failure'},0);

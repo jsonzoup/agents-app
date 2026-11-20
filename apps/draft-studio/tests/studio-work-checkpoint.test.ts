@@ -19,3 +19,21 @@ test('authoritative checkpoint keeps complete IDs and independent revisions afte
   expect(workCheckpoint(repo,repo.conversation('research','r'))).toBeUndefined();
  }finally{repo.close();await rm(home,{recursive:true,force:true});}
 });
+
+test('checkpoint retains current illustrations despite newer stage records and exposes old images for explicit revalidation',async()=>{
+ const home=await mkdtemp(path.join(tmpdir(),'studio-checkpoint-images-')),repo=new StudioRepository(path.join(home,'db.sqlite'));
+ try{
+  const c=repo.conversation('project','p');repo.put('project','p',{title:'test'},0);
+  const image={ownerType:'project',ownerId:'p',sourceRevision:1,stale:false,mime:'image/png',role:'illustration',format:'rich_article'};
+  repo.put('asset','current-illustration',image,0);
+  repo.put('asset','old-illustration',{...image,sourceRevision:0,stale:true},0);
+  repo.put('asset','foreign-illustration',{...image,ownerId:'other',stale:true},0);
+  for(let i=0;i<25;i++)repo.put('asset',`stage-${i}`,{...image,role:'stage_snapshot',mime:'application/json'},0);
+  const checkpoint=workCheckpoint(repo,c)!;
+  expect(checkpoint.assets.items.map(a=>a.id)).toEqual(['current-illustration']);
+  expect(checkpoint.assets.total).toBe(1);
+  expect(checkpoint.historicalImages.items.map(a=>a.id)).toEqual(['old-illustration']);
+  expect(checkpoint.historicalImages.guidance).toContain('image_reuse');
+  expect(checkpoint.historicalImages.guidance).toContain('实际查看');
+ }finally{repo.close();await rm(home,{recursive:true,force:true});}
+});

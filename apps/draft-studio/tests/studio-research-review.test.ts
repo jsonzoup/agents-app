@@ -8,6 +8,19 @@ import { StudioRepository } from "../lib/studio/repository";
 import { StudioService } from "../lib/studio/service";
 import { archiveDocument, briefSchema, digest } from "../lib/studio/domain";
 import { resolveTopicReview, topicReviewDecisionSchema } from "../lib/studio/research-review";
+import { requireReviewSkills, topicReviewSkills } from "../lib/studio/review-skills";
+
+test("review submission requires actual skill loads in the reviewer session", async () => {
+ const home=await mkdtemp(path.join(tmpdir(),"review-skill-gate-")),repo=new StudioRepository(path.join(home,"db.sqlite"));
+ try {
+  const reviewer=repo.conversation("research","review:research:fixture"),other=repo.conversation("research","other");
+  for(const name of topicReviewSkills.filter(name=>name!=="draft-studio-editorial-v2")) repo.append(reviewer.id,"skill.loaded",{value:{name,content:"loaded skill"}});
+  repo.append(other.id,"skill.loaded",{value:{name:"draft-studio-editorial-v2",content:"loaded skill"}});
+  expect(()=>requireReviewSkills(repo,reviewer,topicReviewSkills)).toThrow("draft-studio-editorial-v2");
+  repo.append(reviewer.id,"skill.loaded",{value:{name:"draft-studio-editorial-v2",content:"loaded skill"}});
+  expect(()=>requireReviewSkills(repo,reviewer,topicReviewSkills)).not.toThrow();
+ } finally {repo.close();await rm(home,{recursive:true,force:true});}
+});
 
 test("hard-gate rejection has one effective decision and actionable reasons without discarding the model opinion", () => {
   const result = topicReviewDecisionSchema.parse({ decision: "accepted", explanationBenefit: true, readerRelevance: true, evidenceSupportsThesis: true, causalityBounded: true, titles: [1, 2, 3].map(() => ({ accurate: true, reason: "标题保持事实边界" })), reasons: ["模型认为有解释价值"], improvements: [] });
@@ -18,6 +31,24 @@ test("hard-gate rejection has one effective decision and actionable reasons with
   expect(resolveTopicReview(result, { accepted: true, issues: [], independentSources: 2 }).accepted).toBe(true);
   expect(resolveTopicReview({ ...result, evidenceSupportsThesis: false }, { accepted: true, issues: [], independentSources: 2 }).decision).toBe("needs_research");
   expect(resolveTopicReview({ ...result, decision: "rejected" }, { accepted: true, issues: [], independentSources: 2 }).decision).toBe("rejected");
+});
+
+test("new research round preserves evidence and provenance without reusing review quota or approval", async () => {
+ const home=await mkdtemp(path.join(tmpdir(),"research-reopen-")),repo=new StudioRepository(path.join(home,"db.sqlite")),service=new StudioService(home,repo);
+ try {
+  const original=service.createResearch("为什么局部提速没有改善交付？","original");
+  const doc=archiveDocument(repo,{url:"https://fixture.example/evidence",publisher:"Fixture",title:"原文",text:"局部效率不能代表整体交付。"});
+  const ref={documentId:doc.data.documentId,documentVersion:doc.data.version,paragraphId:doc.data.paragraphs[0]!.id,quote:doc.data.text};
+  const brief=briefSchema.parse({editorial:handoff([ref]),question:"为什么局部提速没有改善交付？",thesis:"局部效率不能直接代表整体交付效率。",mechanism:"等待和验收仍影响整个交付过程。",readerValue:"帮助小团队识别需要优化的实际环节。",readerSituation:"预算有限的小团队",method:"mechanism",connectionReason:"对比局部操作和整体交付。",alternatives:["任务难度不同"],bounds:["仅限已引用资料"],gaps:[],supports:[ref],refutes:[],searchHistory:[],titles:[1,2,3].map(n=>({text:`局部效率与整体交付 ${n}`,reason:"保留证据范围"})),lenses:["developer"],kind:"official_announcement",sourceAttribution:"原始资料自述",status:"accepted",decisionReason:"有明确解释价值"});
+  repo.put("brief","source-brief",{...brief,ownerId:original.run.id,evidenceHash:digest([ref])},0);
+  for(let i=0;i<5;i++)repo.consume(original.run.id,"topicReviews:source-brief",5);
+  const next=service.reopenResearchRound(original.run.id,"round-key");
+  expect(service.reopenResearchRound(original.run.id,"round-key").run.id).toBe(next.run.id);
+  expect(next.run.id).not.toBe(original.run.id);expect(next.conversation.sessionId).not.toBe(original.conversation.sessionId);
+  expect((next.brief.data as any).supports).toEqual([ref]);expect((next.brief.data as any).reopenedFrom).toEqual({runId:original.run.id,briefId:"source-brief",briefRevision:1});
+  expect(repo.usage(next.run.id)).toEqual([]);expect(repo.usage(original.run.id).find((x:any)=>x.resource==="topicReviews:source-brief")?.used).toBe(5);
+  expect(repo.list("topic_review",{equals:{ownerId:next.run.id}}).total).toBe(0);
+ } finally {await service.close();repo.close();await rm(home,{recursive:true,force:true});}
 });
 
 class ResearchJudge extends LlmAdapter {
@@ -65,6 +96,8 @@ test("independent native research review blocks valueless brief, binds version, 
     await expect(tools.topic_submit.execute({briefId:brief.id,reviewId:approved.id,idempotencyKey:'stale'},signal)).rejects.toThrow('独立价值审校');
     const current=await review(brief.id,3,'current');
     const topic = await tools.topic_submit.execute({ briefId: brief.id, reviewId: current.id, idempotencyKey: "insert" }, signal) as { id: string };
+    repo.put('brief',brief.id,{...repo.get<any>('brief',brief.id)!.data,bounds:['再次改变范围']},3);
+    await expect(review(brief.id,4,'over-limit')).rejects.toThrow();
     const second = service.createResearch("另一轮相同机制研究", "two"), otherTools = service.tools(second.conversation);
     repo.put("brief", "b2", { ...value, ownerId: second.run.id, evidenceHash: digest(refs) }, 0);
     const otherReview = await review("b2", 1, "other", otherTools);
@@ -77,5 +110,14 @@ test("independent native research review blocks valueless brief, binds version, 
     repo.put('brief','blocked',{...value,ownerId:second.run.id,gaps:['关键事实未核实'],evidenceHash:digest(refs)},0);
     await expect(otherTools.topic_review_submit.execute({briefId:'blocked',expectedRevision:1,idempotencyKey:'blocked'},signal)).rejects.toThrow('预检未通过');
     expect(repo.list('job').total).toBe(jobs);expect(repo.usage(second.run.id).find(r=>r.resource==='topicReviews')?.used).toBe(usage);expect(repo.list('review_preflight').total).toBe(1);
+    const prior=[...repo.scan<any>('job',{ownerId:second.run.id,kind:'research_review'})][0];
+    repo.put('job',prior.id,{...prior.data,state:'failed',errorCode:'SKILL_NOT_LOADED',error:'fixture environment failure'},prior.revision);
+    const blocked=await otherTools.topic_review_submit.execute({briefId:'b2',expectedRevision:1,idempotencyKey:'new-key-after-failure'},signal) as any;
+    expect(blocked.id).toBe(prior.id);expect(blocked.blocked).toBe(true);expect(blocked.reused).toBe(true);expect(repo.list('job').total).toBe(jobs);
+    (service as any).executeIntent=async()=>{};
+    service.accept(second.conversation,'请继续审校这个简报','user-new-round');
+    const renewed=await review('b2',1,'new-round',otherTools);
+    expect(renewed.id).not.toBe(otherReview.id);expect(renewed.data.accepted).toBe(true);
+    expect(repo.usage(second.run.id).find(row=>row.resource==='topicReviews')?.used).toBe(1);
   } finally { await service.close(); repo.close(); await rm(home, { recursive: true, force: true }); }
 }, 30000);

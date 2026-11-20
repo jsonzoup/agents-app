@@ -24,7 +24,7 @@ export default function ContentCatalog({ projectId, revision, title, shortTitle,
     const video = kind === "video_landscape" ? value?.videos?.landscape : kind === "video_portrait" ? value?.videos?.portrait : undefined;
     return video ? [video.assetId, video.coverAssetId] : [];
   }
-  return <section aria-label="创作内容"><div className="ds-heading"><div><h2>一份作品，多种表达</h2><p className="ds-muted">内容独立制作，按需重新生成。切换渠道预览不会重复创作。</p></div></div>{error && <p role="alert" className="ds-error">{error}</p>}<div className="ds-content-catalog">{(Object.keys(generationOutputs) as OutputKind[]).map(kind => {
+  return <section aria-label="创作内容">{error && <p role="alert" className="ds-error">{error}</p>}<div className="ds-content-catalog">{(Object.keys(generationOutputs) as OutputKind[]).map(kind => {
     const media = ids(kind), text = kind === "title" ? title : kind === "short_title" ? shortTitle : kind === "summary" ? summary : kind === "short_text" ? shortBody : kind === "text" ? body : "", stale = Boolean(media.length && outdated), available = Boolean(text || media.length || kind === "topics" && topics.length);
     const missing = kind === "rich_article" && (available || body.trim()) ? !body.trim() ? "缺少正文" : !value?.richArticle?.length ? "缺少插图" : !value.coverLandscape ? "缺少封面" : null : null;
     return <article className={`ds-content-tile${kind === "rich_article" ? " ds-rich-article-tile" : ""}`} key={kind}><div className="ds-heading"><h3>{generationOutputs[kind]}</h3><span className="ds-tag">{stale ? "待更新" : missing || (available ? "已有内容" : "待创作")}</span></div><p className="ds-muted">{outputHints[kind]}</p>{text && <p className="ds-content-excerpt">{text}</p>}{kind === "topics" && <TopicTags topics={topics}/>}

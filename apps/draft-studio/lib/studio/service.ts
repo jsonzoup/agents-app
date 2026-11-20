@@ -1,5 +1,14 @@
+import { imageReferenceShape, resolveImageInputs, imageViewConnection } from "./image-input";
+import { viewImages } from "./image-view";
+import { diagramSchema, saveDiagram } from "./diagram";
+import { knowledgeEntries, knowledgeEntry } from "./entries";
+import { recordDocumentReading, requirePlanningReads } from "./research-reading";
+import { seriesLearningSchema, seriesMemorySchema, seriesReviewInstructions } from "./series-learning";
 import { EDITORIAL_VERSION, editorialInstructions, researchHandoffSchema, creativeCardSchema, videoNarrativeSchema, editorialReviewSchema, feedbackSchema, voiceProfileSchema } from "./editorial-contract";
 import { storyPrinciples } from "./story-principles";
+import { editorialQualityInstructions, narrativeStrategies, repeatedQuoteCandidates } from "./editorial-quality";
+import { editorialScoreSchema, weightedScore } from "./editorial-score";
+import { repairPlanSchema, validateReviewFeedback, reviewFeedback, reviewFeedbackInstructions } from './review-feedback';
 declare module "@deepseek-ai/dsh-llm" { interface MessageSourceMap { "draft-studio-internal": { kind: "draft-studio-internal"; form: "notice" }; } }
 import { randomUUID, randomBytes } from "node:crypto";
 import { z } from "zod";
@@ -39,6 +48,7 @@ import { reviewResearch, topicReviewDecisionSchema, type TopicReviewInput, type 
 import { StudioScheduler, researchSceneInstructions } from "./scheduler";
 import { StudioCollection } from "./collection";
 import { StudioHotspots, hotTopicsSchema } from "./hotspots";
+import { StudioAIHot, aihotDescription, aihotQuerySchema } from "./aihot";
 import { StudioEngine } from "./engine";
 import { bodyCharacterCount, explicitLengthRequirement } from "./writing-constraints";
 import { videoInspection } from "./video-inspection";
@@ -47,6 +57,7 @@ import { validateSources, nominateSource } from "./source-management";
 import { sourcePolicy, sourcePolicyVersion, knowledgeDocumentReason, catalogPolicyForUrl, irrelevantPage } from "./source-policy";
 import { matchedEntities } from "./knowledge-terms";
 import { entityCategory, existingEntity, validEntityEvidence } from "./entity-catalog";
+import { requireReviewSkills, textReviewSkills, topicReviewSkills } from "./review-skills";
 import { KnowledgeBuilding } from "./knowledge-building";
 import { SourceRecognition, smartRuleSchema, type Recognition, type SmartRule } from "./source-recognition";
 import type { JobContext } from "./jobs";
@@ -58,13 +69,15 @@ import {validateStoryboard,storyboardSchema,videoDirectionInstructions,type Stor
 import { dependencyHealth } from './health';
 import { workCheckpoint } from './work-checkpoint';
 import { textModelLimits } from './text-models';
-import {cardInput,scriptInput,expandEvidence} from './evidence-handles';
+import {cardInput,scriptInput,expandEvidence,completeCardEvidence} from './evidence-handles';
 import {installReviewerTools} from './reviewer-tools';
 import {StageArtifacts} from './stage-artifacts';
-import {reviewPlan,REVIEW_POLICY,stableIssueKey} from './review-plan';
+import {reviewPlan,REVIEW_POLICY,stableIssueKey,reviewConvergenceInstructions} from './review-plan';
 import {toolFailure} from './tool-errors';
 import {searchCapability} from './search';
 import {buildWorkflowTools,workflowTools,retiredModelTools,workflowInstructions} from './workflow-tools';
+import { type WorkReport } from './work-status';
+import { StudioSeries, seriesInstructions, seriesPlanningInstructions, outlineChaptersSchema, seriesPlanPatchSchema } from './series';
 
 const key = z.string().min(1).max(200), revision = z.number().int().nonnegative();
 const researchQuestionValue = z.object({ question: z.string().min(5), hypothesis: z.string().min(10), method: briefSchema.shape.method, connectionReason: z.string().min(10), readerSituation: z.string().min(5), alternatives: z.array(z.string().min(1)).min(1), falsification: z.string().min(10), gaps: z.array(z.string()), supports: z.array(evidenceSchema), refutes: z.array(evidenceSchema), status: z.enum(["exploring", "supported", "refuted", "unresolved"]), conclusion: z.string() });
@@ -82,6 +95,7 @@ export class StudioService {
   readonly research: StudioResearch;
   readonly quality: StudioQuality;
   readonly scheduler: StudioScheduler;
+  readonly series: StudioSeries;
   readonly collection: StudioCollection;
   readonly hotspots: StudioHotspots;
   readonly engine: StudioEngine;
@@ -193,6 +207,25 @@ export class StudioService {
     this.engine = new StudioEngine(repo, this.jobs);
     this.scheduler = new StudioScheduler(repo, { create: (question, key, budget) => this.createResearch(question, key, budget), knowledge: (name, key) => this.researchEntity(name, key), accept: (conversation, text, key, task) => this.accept(conversation, text, key, [], "user", "goal", false, task) });
     this.scheduler.ensureDefault();
+    this.series = new StudioSeries(repo, {
+      plan: (context, key) => {
+        const data = JSON.parse(context);
+        const target = this.createResearch(`系列大纲：${data.title}`, key);
+        repo.put("research", target.run.id, { ...target.run.data, purpose: "series-outline" }, target.run.revision);
+        this.accept(target.conversation, `请先研究并规划系列《${data.title}》的大纲，保存后等待用户审核。${data.feedback ? `调整意见：${data.feedback}` : ""}`, `${key}:intent`, [], "user", "goal", false, { kind: "series-outline", version: 1, instructions: seriesPlanningInstructions, context });
+        return { researchId: target.run.id };
+      },
+      start: (text, key, selection, context) => this.startProject(text + (selection.instruction ? `\n每期创作要求：${selection.instruction}` : ""), key, undefined, selection, context),
+      retry: (episode, key) => {
+        const project = repo.get<StudioProject>("project", episode.projectId);
+        if (!project || repo.isDeleted("project", episode.projectId)) throw new StudioError("NOT_FOUND", "本期作品已删除，无法继续。", 404);
+        const conversation = repo.conversation("project", episode.projectId);
+        if (repo.executionStatus("project", episode.projectId) !== "idle") throw new StudioError("GENERATION_BUSY", "本期仍在执行，请稍后。", 409);
+        this.quality.restartForMessage(project.id);
+        const intent = this.accept(conversation, "继续本系列当前期，复用已保存研究与素材，完成剩余所选内容。先核对当前审校报告、创作卡和交付清单；缺少有效交付不等于正文需要重写。审校通过后使用 reportId 保存交付，不以保存初版或口头完成代替。", key, [], "user", "goal", false, { kind: "generation", version: 1, instructions: seriesInstructions + generationInstructions(episode.generation), context: episode.context });
+        repo.put("generation_request", intent.id, { projectId: project.id, sessionId: conversation.sessionId, selection: episode.generation, contentRevision: project.revision, intentId: intent.id }, 0);
+      },
+    });
     this.weknora = new StudioWeKnora(repo, async () => {
       const [{ activeWeKnoraConfig }, { builtinWeKnoraState }, { configuredEmbeddingConfig }] = await Promise.all([import("../knowledge-plugins"), import("../weknora-runtime"), import("../embeddings")]);
       const config = await activeWeKnoraConfig();
@@ -231,11 +264,11 @@ export class StudioService {
     });
     this.hotspots.settings();
     this.persona.enableNewHotspotTools();
-    this.jobs.register("quality_review", async (raw, context) => this.runReview(raw as { projectId: string; revision: number; writerSessionId: string; generation: string }, context.signal));
+    this.jobs.register("quality_review", async (raw, context) => this.runReview(raw as { projectId: string; revision: number; writerSessionId: string; generation: string }, context.signal, value => context.checkpoint(value)));
     this.jobs.register("research_review", (raw, context) => reviewResearch(raw as TopicReviewInput, context, { repo, runtime: () => this.getRuntime(), bind: async conversation => { const input = raw as TopicReviewInput; this.bindReviewPersona(conversation, input.writerSessionId); await this.settings.freezeSession(conversation.sessionId, await this.settings.bindSession(input.writerSessionId)); } }));
     this.jobs.register("media_inspection", async (raw, context) => {
       const input = raw as InspectionInput;
-      try { return await inspectMedia(input, context, { repo, artifacts: this.artifacts, runtime: () => this.getRuntime(), bind: async (conversation, images) => {
+      try { return await inspectMedia(input, context, { repo, artifacts: this.artifacts, series: this.series.projectSnapshot(input.projectId), runtime: () => this.getRuntime(), bind: async (conversation, images) => {
         this.bindReviewPersona(conversation, input.writerSessionId);
         const writer = await this.settings.bindSession(input.writerSessionId); await this.settings.freezeSession(conversation.sessionId, writer);
         this.inspectionImages.set(conversation.sessionId, images);
@@ -313,8 +346,11 @@ export class StudioService {
     const stored = this.repo.get<ReturnType<typeof import('./chat-transport').chatCapabilities>>('chat_view', conversation.id)?.data;
     const saved = stored && chatCapabilities(stored, this.repo, conversation.id);
     const binding = this.repo.get<PersonaBinding>('assistant_binding', conversation.id)?.data;
-    const tools = this.toolCatalog();
-    return { ...(saved ?? { sessionId: conversation.sessionId, tools: Object.entries(tools).filter(([name]) => !binding || binding.tools.includes(name)).map(([name, description]) => ({ name, description })), skills: binding?.skills.map(name => ({ name, description: '' })) ?? [], projections: { values: {} } }), budget: new StudioExecutionBudget(this.repo).status(conversation), status: 'idle', execution: { active: this.pendingConversationWork(conversation), cursor: this.repo.cursor(conversation.id) } };
+    // Native cached projections can predate an application tool upgrade. Keep
+    // native capabilities, but describe MCP tools from the current scoped API.
+    const tools = [...((saved?.tools ?? []) as { name: string; description: string }[]).filter(tool => !tool.name.startsWith('mcp__draft_studio__')),
+      ...Object.entries(this.tools(conversation)).map(([name, spec]) => ({ name: `mcp__draft_studio__${name}`, description: spec.description }))];
+    return { ...(saved ?? { sessionId: conversation.sessionId, skills: binding?.skills.map(name => ({ name, description: '' })) ?? [], projections: { values: {} } }), tools, budget: new StudioExecutionBudget(this.repo).status(conversation), status: 'idle', execution: { active: this.pendingConversationWork(conversation), cursor: this.repo.cursor(conversation.id) } };
   }
   private pendingConversationWork(conversation: Conversation) {
     return Boolean(this.repo.db.prepare("SELECT 1 FROM studio_records WHERE (kind='intent' AND status IN ('queued','dispatching') AND json_extract(data,'$.conversation.id')=?) OR (kind='job' AND status IN ('queued','running','waiting','cancelling') AND json_extract(data,'$.conversationId')=?) LIMIT 1").get(conversation.id, conversation.id));
@@ -343,25 +379,34 @@ export class StudioService {
           const image=await store.readImage(ref,request.signal);return{mediaType:ref.mediaType,data:image.data};
         }),
         provider: "draft-studio-chat", model: settings.chat.model,
-        compaction: { headroomTokens: 8192, maxTokens: 4096, retainTokens: 12000, thresholdRatio: 0.65, compactionRetries: 0,
-          modelPolicies: ['mimo-v2.6-flash','mimo-v2.6-pro','mimo-v2.6-pro-ultraspeed'].map(model=>({provider:'draft-studio-chat',model,thresholdRatio:0.2,retainTokens:24000})) },
         adapters: [{ provider: "draft-studio-inspection", adapter: this.options.adapter ?? new StudioChatAdapter(request => { const config = request?.sessionId ? this.configurations.get(String(request.sessionId)) ?? settings : settings; const images = request?.sessionId ? this.inspectionImages.get(String(request.sessionId)) : undefined; return { apiKey: config.inspection.apiKey, baseURL: config.inspection.url, model: config.inspection.model, inspectionImages: images }; }) }],
-        route: async conversation => { const config = await this.settings.bindSession(conversation.sessionId); this.configurations.set(conversation.sessionId, config); const descriptor = this.settings.describe(config), prior = this.repo.get('session_config',conversation.id); if (prior?.data.hash !== descriptor.hash) this.repo.put("session_config", conversation.id, descriptor, prior?.revision??0); return conversation.ownerId.startsWith("review:media:") ? { provider: "draft-studio-inspection", model: config.inspection.model } : { provider: "draft-studio-chat", model: conversation.ownerId.startsWith("review:")&&config.reviewer?config.reviewer.model:config.chat.model, maxTokens:conversation.ownerId.startsWith("review:")?(this.repo.get("review_input",conversation.id)?.data.plan as any)?.limits?.maxTokens??12000:32768 }; },
+        route: async conversation => { const config = await this.settings.bindSession(conversation.sessionId); this.configurations.set(conversation.sessionId, config); const descriptor = this.settings.describe(config), prior = this.repo.get('session_config',conversation.id); if (prior?.data.hash !== descriptor.hash) this.repo.put("session_config", conversation.id, descriptor, prior?.revision??0); return (conversation.ownerId.startsWith("review:media:") || conversation.ownerId.startsWith("view:image:")) ? { provider: "draft-studio-inspection", model: config.inspection.model, ...(conversation.ownerId.startsWith("view:image:") ? {maxTokens:4096} : {}) } : { provider: "draft-studio-chat", model: conversation.ownerId.startsWith("review:")&&config.reviewer?config.reviewer.model:config.chat.model, maxTokens:conversation.ownerId.startsWith("review:")?(this.repo.get("review_input",conversation.id)?.data.plan as any)?.limits?.maxTokens??12000:32768 }; },
         skillRoots: [], persona: conversation => this.personaBinding(conversation),
-        mcp: conversation => conversation.ownerId.startsWith("review:") ? undefined : ({ url: this.options.mcpUrl ?? `http://127.0.0.1:${Number(process.env.PORT) || 8794}/mcp`, token: this.token(conversation) }),
-        context: conversation => { const owner=this.repo.get(conversation.ownerType,conversation.ownerId),budget=new StudioExecutionBudget(this.repo).status(conversation); return JSON.stringify({ ownerType: conversation.ownerType, ownerId: conversation.ownerId, current: owner && {id:owner.id,revision:owner.revision,title:owner.data.title,channel:owner.data.channel,status:owner.data.status,contentHash:owner.data.contentHash,briefId:owner.data.briefId}, execution: budget&&{startedAt:budget.startedAt,softDeadline:budget.softDeadline,deadline:budget.deadline,targetMinutes:10,hardLimitMinutes:30}, skillMaintenance: this.repo.get("skill_maintenance", conversation.ownerId)?.data, editorialVersion:EDITORIAL_VERSION, authorVoice:this.repo.get("editorial_voice","author")?.data, editorialFeedback:conversation.ownerType==="project"?this.editorialFeedback(conversation.ownerId).items.slice(0,5):[], constraints: { maxRepairs: 4, actualAudioReview: "not_verified", mediaReview: reviewPolicy(this.repo), draftFirst: true } }); },
+        mcp: conversation => (conversation.ownerId.startsWith("review:") || conversation.ownerId.startsWith("view:image:")) ? undefined : ({ url: this.options.mcpUrl ?? `http://127.0.0.1:${Number(process.env.PORT) || 8794}/mcp`, token: this.token(conversation) }),
+        context: conversation => { const owner=this.repo.get(conversation.ownerType,conversation.ownerId),budget=new StudioExecutionBudget(this.repo).status(conversation); return JSON.stringify({ ownerType: conversation.ownerType, ownerId: conversation.ownerId, current: owner && {id:owner.id,revision:owner.revision,title:owner.data.title,channel:owner.data.channel,status:owner.data.status,contentHash:owner.data.contentHash,briefId:owner.data.briefId}, execution: budget&&{startedAt:budget.startedAt,softDeadline:budget.softDeadline,deadline:budget.deadline,targetMinutes:10,hardLimitMinutes:30}, skillMaintenance: this.repo.get("skill_maintenance", conversation.ownerId)?.data, editorialVersion:EDITORIAL_VERSION, authorVoice:this.repo.get("editorial_voice","author")?.data, editorialFeedback:conversation.ownerType==="project"?this.editorialFeedback(conversation.ownerId).items.slice(0,5):[], constraints: { maxReviews: 2, actualAudioReview: "not_verified", mediaReview: reviewPolicy(this.repo), draftFirst: true } }); },
         setup: async (ctx, _agent, conversation) => {
+          if (conversation.ownerId.startsWith('view:image:')) return;
+          if (this.series.planningContext(conversation.ownerId)) {
+            ctx.systemPrompt.section({ name: "series-planning", order: 100, text: seriesPlanningInstructions });
+            ctx.systemPrompt.context({ name: "series-plan", order: 15, required: true, interpolate: false, text: () => JSON.stringify(this.series.planningContext(conversation.ownerId)) });
+          }
+          if (conversation.ownerType === "project" && this.series.projectSnapshot(conversation.ownerId)) {
+            ctx.systemPrompt.section({ name: "series-continuity", order: 14, text: seriesInstructions });
+            ctx.systemPrompt.context({ name: "series-episode", order: 15, required: true, interpolate: false, text: () => JSON.stringify(this.series.projectSnapshot(conversation.ownerId)) });
+          }
           ctx.systemPrompt.context({name:'current-work-checkpoint',order:13,required:true,interpolate:false,text:()=>JSON.stringify(workCheckpoint(this.repo,conversation)??{})});
           const enabled = this.personaBinding(conversation).tools;
           installReviewerTools(ctx,this.repo,conversation);
           ctx.systemPrompt.section({name:"workflow-v3",order:99,text:conversation.ownerId.startsWith('review:')?'当前 workflow-v3 独立审校，只读冻结输入、evidence_read、review_checkpoint_save 和最终结果提交；无需生产预检或媒体工具。':workflowInstructions()});
-          ctx.systemPrompt.section({name:"editorial-v2",order:22,text:storyPrinciples + editorialInstructions});
-          if (conversation.ownerType === "project") ctx.systemPrompt.section({ name: "draft-first-review-policy", order: 20, text: `当前应用规则覆盖旧技能中的交付门禁：先产出初版，保存正文后调用delivery_save不传reportId，随后生成所选素材并再次保存初版；初版是可查看下载的成果，不表示审校通过。文字独立审校保留事实和证据标准，但失败或四轮停止不能阻断素材制作或初版保存，不重置轮次反复付费。审校返回stopped时停止复检，保留问题并完成初版。只改措辞或可选风格不返工。当前媒体审校配置：${JSON.stringify(reviewPolicy(this.repo))}。图片、视频默认关闭；关闭时不调用media_inspect，不因缺少媒体审校阻断初版或文本已通过的交付。开启时同一素材字节版本最多检查一次，不自动修图/重做视频。未审校明确记为未检查，不能伪称通过。初版保存不改变正文revision。` });
+          ctx.systemPrompt.section({name:"editorial-v2",order:22,text:storyPrinciples + editorialInstructions + editorialQualityInstructions + narrativeStrategies});
+          ctx.systemPrompt.section({name:'review-convergence',order:21,text:reviewConvergenceInstructions});
+          if(conversation.ownerType==='project')ctx.systemPrompt.section({name:'review-feedback-loop',order:22,text:reviewFeedbackInstructions});
+          if (conversation.ownerType === "project") ctx.systemPrompt.section({ name: "draft-first-review-policy", order: 20, text: `先保存初版，再进行文字审校；初审不足90分或存在实质问题时集中修订一次并复审。第二轮仍未达标立即停止本次生成和审校，保留当前成果与问题；不要继续提交媒体。90分及以上且没有必须修复问题才进入后续素材制作。审校未完成不能通过。当前媒体审校配置：${JSON.stringify(reviewPolicy(this.repo))}。` });
           if (conversation.ownerType === "project") ctx.systemPrompt.section({ name: "publishing-topics", order: 5, text: "完整创作默认生成3—5个相关发布话题，用article_save.topics数组保存，不带#，不混入正文或口播，不编造热搜或趋势。只生成话题时复用标题和正文，不生成媒体。先保存话题并随文字审校，再制作媒体。" });
           if (conversation.ownerType === 'project' && !conversation.ownerId.startsWith('review:')) ctx.systemPrompt.section({name:'production-critical-path',order:21,text:'本轮执行顺序：先一次保存全部所选文字字段并保存初版，完成必要文字审校及实质修复，再以最终正文版本并行保存视觉规格和口播；最后提交媒体。制作媒体期间不再为文风、可选润色或补充话题重写正文，不因媒体失败改正文来重置任务。正文没变化时直接复用。必须修正事实错误或用户新要求时，先停止旧版本未提交的任务，再修改，只恢复受影响的素材。网络下载失败且已有remoteId/checkpoint时job_retry原任务，不换key重新合成。模型已收到的真实Job ID应直接使用，不重读全部历史、不逐张轮询。无指定数量时贴图3—5张、正文插图1—2张，每张有独立解释价值；只有用户指定或内容确有需要才增加，不重复生成同构封面。小于两分钟视频按完整语义段落组织3—6幕，不按每句话拆幕；各幕语音并行提交，横竖版共享口播。'});
-          if (conversation.ownerType === "project" && !conversation.ownerId.startsWith("review:")) ctx.systemPrompt.section({ name: "unified-composition", order: 4, text: "所谓普通人视角，是用清楚、自然的语言和具体可信的场景、问题、利益关系或选择解释复杂变化，让不同背景的读者理解并产生共鸣；不是在标题或正文套用“对普通人来说”等标签式句式，也不要求每篇都硬接日常生活。根据题材保留前沿技术、商业机制、行业人士和专业深度，必要术语解释清楚；尊重读者，不虚构处境或强行煽情。根据题材选择有意义的具体问题、真实困惑或矛盾，解释机制和更广泛的意义，提供有用的判断或启发。避免术语堆砌、夸张和制造焦虑；情绪表达与事实均须有依据。创作时实际加载 draft-studio-composition。它是当前统一内容契约，旧技能中的切换渠道正文指示已移除。作品的内容类型与渠道分离。用article_save保存title/shortTitle/summary/shortBody/body，shortBody为约900字且少于1000字的小红书独立正文，不能截断body代替，用composition_read/composition_save读写图文插图位置、贴图顺序、横竖封面和横竖视频。渠道只用于预览，新创作不逐渠道切换channel_select或重写。先完成所选文字再生成媒体，复用同题证据和未变化的口播。图文包含统一正文、段落插图与横版封面，公众号和头条复用正文与插图；公众号封面绑定coverLandscape，头条文章宽幅封面单独生成并绑定coverToutiao；头条列表3:2缩略图按需绑定coverToutiaoList，不把缺少插图或封面的图文标为完成。横竖视频需在scene_save.value.orientation及 video_render_submit.spec.orientation明确一致，不能用ZIP代替成片。预览不等于审校通过。" });
+          if (conversation.ownerType === "project" && !conversation.ownerId.startsWith("review:")) ctx.systemPrompt.section({ name: "unified-composition", order: 4, text: "所谓普通人视角，是用清楚、自然的语言和具体可信的场景、问题、利益关系或选择解释复杂变化，让不同背景的读者理解并产生共鸣；不是在标题或正文套用“对普通人来说”等标签式句式，也不要求每篇都硬接日常生活。根据题材保留前沿技术、商业机制、行业人士和专业深度，必要术语解释清楚；尊重读者，不虚构处境或强行煽情。根据题材选择有意义的具体问题、真实困惑或矛盾，解释机制和更广泛的意义，提供有用的判断或启发。避免术语堆砌、夸张和制造焦虑；情绪表达与事实均须有依据。创作时实际加载 draft-studio-composition。它是当前统一内容契约，旧技能中的切换渠道正文指示已移除。作品的内容类型与渠道分离。用article_save保存title/shortTitle/summary/shortBody/body，shortBody为约900字且少于1000字的小红书独立正文，不能截断body代替，用composition_read/composition_save读写图文插图位置、贴图顺序、横竖封面和横竖视频。渠道只用于预览，新创作不逐渠道切换channel_select或重写。先完成所选文字再生成媒体，复用同题证据和未变化的口播。图文包含统一正文、段落插图与横版封面，公众号和头条复用正文与插图；公众号封面绑定coverLandscape，头条文章封面按约839:654单独生成并绑定coverToutiao；头条列表3:2缩略图按需绑定coverToutiaoList，不把缺少插图或封面的图文标为完成。横竖视频需在scene_save.value.orientation及 video_render_submit.spec.orientation明确一致，不能用ZIP代替成片。预览不等于审校通过。" });
           if (conversation.ownerType === 'project') ctx.systemPrompt.section({ name: 'video-runtime-contract', order: 5, text: videoDirectionInstructions+'\n复杂动画路径：'+videoRuntimeInstructions });
-        if (conversation.ownerType === "research" && this.repo.get("research", conversation.ownerId) && !this.repo.get("source_recognition", conversation.ownerId) && this.repo.get("research", conversation.ownerId)?.data.purpose !== "entity-profile" && this.repo.get("research", conversation.ownerId)?.data.purpose !== "knowledge-build" && !String(this.repo.get("research", conversation.ownerId)?.data.title).startsWith("知识条目补全：")) ctx.systemPrompt.section({ name: "research-efficiency", order: 3, text: this.repo.get("hotspot_run", conversation.ownerId) ? "当前为热点嗅探，只发现热点、筛选公开全文入库，不进行选题审校。先加载draft-studio-creator，调用hotspot_status恢复；hotspot_boards后hotspot_topics_save，再web_search/web_read与hotspot_article_save。普通选择自主完成。每题最多3篇有用文章，保留拒绝与不足原因，以10分钟内完成为目标，8分钟收尾、30分钟硬截止，最后research_finish。" : `${researchSceneInstructions}
+        if (conversation.ownerType === "research" && this.repo.get("research", conversation.ownerId) && !this.repo.get("series_planning", conversation.ownerId) && !this.repo.get("source_recognition", conversation.ownerId) && this.repo.get("research", conversation.ownerId)?.data.purpose !== "entity-profile" && this.repo.get("research", conversation.ownerId)?.data.purpose !== "knowledge-build" && !String(this.repo.get("research", conversation.ownerId)?.data.title).startsWith("知识条目补全：")) ctx.systemPrompt.section({ name: "research-efficiency", order: 3, text: this.repo.get("hotspot_run", conversation.ownerId) ? "当前为热点嗅探，只发现热点、筛选公开全文入库，不进行选题审校。先加载draft-studio-creator，调用hotspot_status恢复；hotspot_boards后hotspot_topics_save，再web_search/web_read与hotspot_article_save。普通选择自主完成。每题最多3篇有用文章，保留拒绝与不足原因，以10分钟内完成为目标，8分钟收尾、30分钟硬截止，最后research_finish。" : `${researchSceneInstructions}
 ${researchEfficiency}
 官方单一案例可保存kind=official_announcement并写sourceAttribution，只陈述官方已公开的做法与明确边界，不要求第二独立来源证明官方说了什么。只有跨来源分析或外推效果才按analysis要求至少两个独立原始出处。不要为了补足不适用的来源数量反复访问被拒绝页面。以工具实际门槛为准，预算收尾时优先保存简报并提交独立审校，不把讨论扩大到尚无证据的普遍结论。已排除的推广范围和未来研究问题写bounds；gaps只放当前论点仍缺的必要证据，不因官方未提供无关统计而扩研。先完成简报、独立审校与入池，非当前论点必需的实体图谱扩展随后再做；claimIds/questionIds/topics等简报字段放在brief内，不能作为research_create/research_patch顶层参数。` });
           if (this.repo.get("skill_maintenance", conversation.ownerId)) ctx.systemPrompt.section({ name: "skill-maintenance", order: 2, text: "本会话只维护 Home/skills 中的技能。先加载 draft-studio-skill-maintenance。读取实际文件和 hash 后再更新，冲突重读，完成后重新读取验证。用户请求调整技能时直接执行，不生成文章或开启研究。不修改配置或会话快照。新技能需提醒在设置勾选所属区域并保存人设。" });
@@ -369,28 +414,38 @@ ${researchEfficiency}
             if (!enabled.includes("topic_review_result_submit")) return;
             ctx.tools.register({ name: "topic_review_result_submit", description: "独立选题审校提交结构化结论，包含解释收益、普通人相关性、证据、因果边界及三个标题判断。提交不等于通过，宿主还会核验冻结版本和实际技能。", parameters: z.toJSONSchema(topicReviewDecisionSchema) as never,
               output: { schema: { type: "object", properties: { accepted: { type: "boolean" } }, required: ["accepted"], additionalProperties: false }, render: () => [{ type: "text", text: "选题审校结论已登记。" }] },
-              execute: async raw => { this.admitReviewSubmission(conversation);const value = topicReviewDecisionSchema.parse(raw); const old = this.repo.get("topic_review_submission", conversation.id); this.repo.put("topic_review_submission", conversation.id, value, old?.revision ?? 0); return { accepted: true }; },
+              execute: async raw => { requireReviewSkills(this.repo, conversation, topicReviewSkills); this.admitReviewSubmission(conversation);const value = topicReviewDecisionSchema.parse(raw); const old = this.repo.get("topic_review_submission", conversation.id); this.repo.put("topic_review_submission", conversation.id, value, old?.revision ?? 0); return { accepted: true }; },
             });
             return;
           }
           if (!conversation.ownerId.startsWith("review:") || conversation.ownerId.startsWith("review:media:") || conversation.ownerId.startsWith("review:research:")) return;
           if (!enabled.includes("review_result_submit")) return;
-          const schema = z.object({ observations: editorialReviewSchema, issues: z.array(qualityIssueSchema), status: z.enum(["passed", "failed", "incomplete"]) }).strict();
+          const schema = z.object({ observations: editorialReviewSchema, scores: editorialScoreSchema, issues: z.array(qualityIssueSchema), repairPlan: repairPlanSchema.optional(), status: z.enum(["passed", "failed", "incomplete"]) }).strict();
           ctx.systemPrompt.section({ name: "topic-review", order: 5, text: "topics 是作品发布话题，也属于冻结文本审校范围。核对与正文相关、准确、不误导、不编造热搜或趋势；引用话题问题时quote使用原始#话题。" });
           ctx.tools.register({ name: "review_result_submit", description: "提交独立文本审校的结构化结论。quote 必须逐字来自当前作品；evidence 只能使用冻结包中的完整引用对象，无引用时为空数组。提交后停止，不输出 JSON 文本代替工具。", parameters: z.toJSONSchema(schema) as never,
             output: { schema: { type: "object", properties: { accepted: { type: "boolean" } }, required: ["accepted"], additionalProperties: false }, render: () => [{ type: "text", text: "审校报告已登记，主会话将读取结果。" }] },
             execute: async raw => {
+              requireReviewSkills(this.repo, conversation, textReviewSkills);
+              try {
               this.admitReviewSubmission(conversation);
               const value = schema.parse(raw);
+              validateReviewFeedback(value);
               const binding = this.repo.get<{ projectId: string; revision: number }>("review_input", conversation.id);
               const target = binding && this.repo.version<StudioProject>("project", binding.data.projectId, binding.data.revision);
               if (!target) throw new StudioError("REVIEW_INPUT_MISSING", "审校冻结作品不存在。", 422);
+              for (const item of value.repairPlan ?? []) if (!`${target.data.title}\n${target.data.shortTitle??''}\n${target.data.body}\n${target.data.shortBody??''}\n${target.data.summary??''}`.includes(item.quote)) throw new StudioError('REVIEW_LOCATION_INVALID','修改计划须引用冻结作品中的连续原句。',422);
+              for (const score of Object.values(value.scores)) if (!`${target.data.title}\n${target.data.body}\n${target.data.shortBody ?? ""}`.includes(score.quote)) throw new StudioError("REVIEW_LOCATION_INVALID", "评分依据须引用冻结作品中的连续原句。", 422);
               for(const observation of value.observations){ if(!`${target.data.title}\n${target.data.shortTitle??""}\n${target.data.body}\n${target.data.shortBody??""}\n${target.data.summary??""}\n${(target.data.topics??[]).map(tag=>`#${tag}`).join(" ")}`.includes(observation.quote))throw new StudioError("REVIEW_LOCATION_INVALID","审校观察必须引用冻结作品真实连续原句。",422);this.validateReviewEvidence(target.data,observation.evidence); }
               for (const issue of value.issues) {
                 if (!issue.quote || !`${target.data.title}\n${target.data.shortTitle ?? ""}\n${target.data.body}\n${target.data.shortBody ?? ""}\n${target.data.summary ?? ""}\n${(target.data.topics ?? []).map(tag => `#${tag}`).join(" ")}`.includes(issue.quote)) throw new StudioError("REVIEW_LOCATION_INVALID", "quote 必须逐字摘自冻结作品，不能拼接或省略。", 422);
                 this.validateReviewEvidence(target.data, issue.evidence);
               }
               const old = this.repo.get("review_submission", conversation.id); this.repo.put("review_submission", conversation.id, value, old?.revision ?? 0); return { accepted: true };
+              } catch (error) {
+                const old=this.repo.get('review_error',conversation.id), failure={code:error instanceof StudioError?error.code:'REVIEW_RESPONSE_INVALID',message:error instanceof Error?error.message:'审校提交失败。'};
+                this.repo.put('review_error',conversation.id,{first:old?.data.first??failure,last:failure},old?.revision??0);
+                throw error;
+              }
             },
           });
         },
@@ -398,24 +453,29 @@ ${researchEfficiency}
   }
   private admitReviewSubmission(c:Conversation){
     const old=this.repo.get('review_attempt',c.id),count=Number(old?.data.count??0)+1;
-    if(count>3)throw new StudioError('REVIEW_PROTOCOL_LIMIT','结果格式或定位连续失败，已保留检查点；不能原样重复提交。',422);
+    if(count>3){const oldStop=this.repo.get('review_stop',c.id);this.repo.put('review_stop',c.id,{reason:'REVIEW_PROTOCOL_LIMIT'},oldStop?.revision??0);throw new StudioError('REVIEW_PROTOCOL_LIMIT','结果格式或定位连续失败，已保留检查点；不能原样重复提交。',422);}
     this.repo.put('review_attempt',c.id,{ownerId:this.repo.get('review_input',c.id)?.data.ownerId,projectId:this.repo.get('review_input',c.id)?.data.projectId,count},old?.revision??0);
   }
-  private async runReview(input: { projectId: string; revision: number; writerSessionId: string; generation: string; editorialCardHash?:string }, signal: AbortSignal) {
+  private async runReview(input: { projectId: string; revision: number; writerSessionId: string; generation: string; editorialCardHash?:string }, signal: AbortSignal, checkpoint?: (value: unknown) => void) {
     const project = this.repo.get<StudioProject>("project", input.projectId);
     if (!project || project.revision !== input.revision) throw new StudioError("VERSION_CONFLICT", "审校输入已经过期。");
     this.requireEditorial(project.id);
     if(input.editorialCardHash&&input.editorialCardHash!==digest(this.repo.get("creative_brief",project.id)!.data))throw new StudioError("VERSION_CONFLICT","审校入队后创作卡已改变，请按当前卡片重新提交。",409);
     const reviewId = randomUUID(), reviewConversation = this.repo.conversation("research", `review:${reviewId}`);
+    checkpoint?.({reportId:reviewId,reviewConversationId:reviewConversation.id});
     const requirements = (this.repo.db.prepare("SELECT id,data FROM studio_records WHERE kind='intent' AND json_extract(data,'$.conversation.sessionId')=? AND coalesce(json_extract(data,'$.source'),'user')='user' ORDER BY created_at,id").all(input.writerSessionId) as { id: string; data: string }[]).map(row => ({ intentId: row.id, text: (JSON.parse(row.data) as Intent).text }));
     const priorReviewRecords = [...this.repo.scan("quality_report", { writerSessionId: input.writerSessionId })]
       .filter(record => record.data.projectId === project.id || !record.data.projectId && this.repo.db.prepare("SELECT 1 FROM studio_records i JOIN studio_conversations c ON c.id=i.id WHERE i.kind='review_input' AND json_extract(i.data,'$.projectId')=? AND c.session_id=? LIMIT 1").get(project.id, String(record.data.reviewerSessionId ?? "")))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id)).slice(0, 1);
-    const priorReviews=priorReviewRecords.map(record => ({ id: record.id, contentRevision: record.data.contentRevision, status: record.data.status, issues: record.data.issues }));
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id)).slice(0, 2);
+    if(priorReviewRecords[0]?.data.status!=='incomplete')priorReviewRecords.splice(1);
+    const priorReviews=priorReviewRecords.map(record => reviewFeedback(record.id,record.data));
     this.bindReviewPersona(reviewConversation,input.writerSessionId);
     const voice=this.repo.get('editorial_voice','author'),creativeCard=this.repo.get('creative_brief',project.id)!;
-    const {surfacePromises,...coreCard}=this.sectionPayload(creativeCard.data);
-    const contextHash=digest({evidence:project.data.evidenceHash,requirements,voice:voice?.data,policy:REVIEW_POLICY,skills:this.personaBinding(reviewConversation).hashes,config:this.settings.describe(await this.settings.bindSession(input.writerSessionId)),card:{...coreCard,surfacePromises:(surfacePromises as any[]??[]).filter(p=>!['shortTitle','summary','shortBody'].includes(p.surface))}});
+    // Title/surface promises are checked by the delta reviewer against the
+    // whole current text; changing them does not invalidate body coverage.
+    const {surfacePromises,titlePromises,selectedTitle,...coreCard}=this.sectionPayload(creativeCard.data);
+    const series = this.series.projectReviewContext(project.id);
+    const contextHash=digest({series,evidence:project.data.evidenceHash,requirements,voice:voice?.data,policy:REVIEW_POLICY,skills:this.personaBinding(reviewConversation).hashes,config:this.settings.describe(await this.settings.bindSession(input.writerSessionId)),card:{...coreCard,surfacePromises:(surfacePromises as any[]??[]).filter(p=>!['shortTitle','summary','shortBody'].includes(p.surface))}});
     const previous=priorReviewRecords[0];
     const previousContent=previous&&this.repo.version<StudioProject>('project',project.id,Number(previous.data.contentRevision))?.data;
     const plan=reviewPlan(project.data,previousContent,previous&&{...previous.data,id:previous.id},contextHash);
@@ -423,7 +483,7 @@ ${researchEfficiency}
     const evidenceRefs=[...(this.evidenceBundle(project.data)?.supports??[]),...(this.evidenceBundle(project.data)?.refutes??[])];
     const lengthRequirement = explicitLengthRequirement(requirements);
     const measurements = { summaryCharacters: shortBodyCount(project.data.summary ?? ""), shortBodyCharacters: shortBodyCount(project.data.shortBody ?? ""), bodyCharacters: bodyCharacterCount(project.data.body), titleCharacters: bodyCharacterCount(project.data.title), counting: "Unicode code points excluding whitespace; title excluded from body", lengthRequirement };
-    this.repo.put("review_input", reviewConversation.id, { projectId: project.id, revision: project.revision, contentHash: project.data.contentHash, requirements, requirementsHash: digest(requirements), priorReviews, measurements, plan, evidenceRefs,inputHash:digest({project:project.data,contextHash}), editorialCardHash:digest(this.repo.get("creative_brief",project.id)!.data) }, 0);
+    this.repo.put("review_input", reviewConversation.id, { projectId: project.id, revision: project.revision, contentHash: project.data.contentHash, series, requirements, requirementsHash: digest(requirements), priorReviews, measurements, plan, evidenceRefs,inputHash:digest({project:project.data,contextHash}), editorialCardHash:digest(this.repo.get("creative_brief",project.id)!.data) }, 0);
     this.bindReviewPersona(reviewConversation, input.writerSessionId);
     // Corrections must converge; a new independent session still needs the
     // previous findings, while loading every historic report inflates tokens.
@@ -434,9 +494,10 @@ ${researchEfficiency}
     signal.addEventListener("abort", cancel, { once: true });
     try {
     signal.throwIfAborted();
-    const reviewContext=`要求：${JSON.stringify(requirements)}。冻结项目与证据：${JSON.stringify({project,plan,creativeCard,voice,measurements,priorReviews,evidence:this.compactEvidence(project.data)})}`;
+    const repeatedQuotes = repeatedQuoteCandidates({ body: project.data.body, shortBody: project.data.shortBody, summary: project.data.summary, title: project.data.title, shortTitle: project.data.shortTitle });
+    const reviewContext=`要求：${JSON.stringify(requirements)}。冻结项目与证据：${JSON.stringify({project,plan,series,creativeCard,voice,measurements,priorReviews,repeatedQuotes,evidence:this.compactEvidence(project.data)})}`;
     const frozen=this.repo.get("review_input",reviewConversation.id)!;this.repo.put("review_input",frozen.id,{...frozen.data,modelContext:reviewContext},frozen.revision);
-    const reviewTask:TaskPrompt = { kind: "text-review", version: 1, instructions: `审校模式 ${plan.mode}。${plan.scope} 只列必须修复的问题。阶段完成可 review_checkpoint_save，最终必须 review_result_submit。证据摘录不够先 evidence_read，未读不能断言原文不存在。输出预算有限，先完成事实/范围判断，再简短覆盖六维。` + editorialInstructions + "审校还须提交observations数组，逐项覆盖judgment/reader_value/title_promise/emotion/voice/narrative，每项含dimension/quote/assessment/evidence；quote逐字来自冻结作品；情绪平静有效，不要求反转。实际加载 draft-studio-editorial-v2。" + reviewPolicy + `你是独立审校员，不是写作者。先用原生 skill 工具实际加载 draft-studio-quality、grill-with-docs、grilling、domain-modeling、humanizer-zh；这些加载互不依赖，一次并列调用，不逐个来回模型。skill_resource_read 只能读参考，不能代替 skill 加载。技能中的质询针对这份内容自行展开，问题返回主会话，不向用户提问或等待批准。本轮只审文本，不声称看图或听音。最后必须调用 review_result_submit 提交结构化结果，不能输出经过转义的 JSON 文本代替工具。issues 的 quote 必须是文章中连续逐字原句，不能加入省略号；locator.paragraph 是字符串；evidence 是冻结证据包中的引用对象数组，缺少证据时 []，不能写字符串说明；缺乏证据须失败并在reason说明。用户创作要求按时间排列，较新明确要求覆盖先前冲突项。逐条核对受众、篇幅、渠道、语气和不得编造的边界；短文不能为了罗列证据细节而变成技术清单。技术准确可以通过缩小论点或删掉非必要例子实现，不强制列全型号。先核对实际篇幅。旧审校意见不是事实、用户约束或批准；只复查本渠道的实际问题。发现与旧修复要求冲突的问题须说明原文依据与区别。写作过程中的目标余量不是额外硬性字数上限；符合明确范围且没有实际理解障碍时不能因预计将来超限而拒绝。纯粹替换正确词语、标题偏好或可选删句不列issues；每条理解障碍须指出读者无法判断的具体信息，不能仅因可能还可更简洁就拒绝。研究简报不是必须逐项展开的正文提纲，允许合并或删除细节。明确标为建议的操作建议不等于来源事实。`, context: reviewContext };
+    const reviewTask:TaskPrompt = { kind: "text-review", version: 1, instructions: `审校模式 ${plan.mode}。${plan.scope} 只列必须修复的问题。阶段完成可 review_checkpoint_save，最终必须 review_result_submit。证据摘录不够先 evidence_read，未读不能断言原文不存在。输出预算有限，先完成事实/范围判断，再简短覆盖六维。` + seriesReviewInstructions + reviewFeedbackInstructions + editorialInstructions + editorialQualityInstructions + "另提交 scores 对象：value 读者收获与价值、depth 论点深度与机制、clarity 清晰与组织、engagement 阅读吸引与节奏、reliability 事实与依据，各为 {score:0至100,quote:正文连续原句,reason:具体理由,improvement:最重要的改进或无需改进}。权重分别25、25、20、15、15，由宿主计算总分。90以上表示内容优秀而非完美；80-89有明显可改善之处；60-79存在显著缺陷；60以下难以满足读者。结合题材与实际证据打分，不因缺故事、短句、情绪或新闻体扣分，不凭单句断言全文。核心事实错误、重要误导或用户要求未兑现仍须列issues，不能用高分抵消。若总分低于90，指出最关键的改进，集中一次修订；最多两轮审校。核对全文关键论证链和标题承诺；repeatedQuotes只是候选，须结合原文判断。审校还须提交observations数组，逐项覆盖judgment/reader_value/title_promise/emotion/voice/narrative，每项含dimension/quote/assessment/evidence；quote逐字来自冻结作品；情绪平静有效。" + reviewPolicy + `你是独立审校员，不是写作者。先用原生 skill 工具实际加载 draft-studio-editorial-v2、draft-studio-quality、grill-with-docs、grilling、domain-modeling、humanizer-zh；这些加载互不依赖，一次并列调用，不逐个来回模型。skill_resource_read 只能读参考，不能代替 skill 加载。技能中的质询针对这份内容自行展开，问题返回主会话，不向用户提问或等待批准。本轮只审文本，不声称看图或听音。最后必须调用 review_result_submit 提交结构化结果，不能输出经过转义的 JSON 文本代替工具。issues 的 quote 必须是文章中连续逐字原句，不能加入省略号；locator.paragraph 是字符串；evidence 是冻结证据包中的引用对象数组，缺少证据时 []，不能写字符串说明；缺乏证据须失败并在reason说明。用户创作要求按时间排列，较新明确要求覆盖先前冲突项。逐条核对受众、篇幅、渠道、语气和不得编造的边界；短文不能为了罗列证据细节而变成技术清单。技术准确可以通过缩小论点或删掉非必要例子实现，不强制列全型号。先核对实际篇幅。旧审校意见不是事实、用户约束或批准；只复查本渠道的实际问题。发现与旧修复要求冲突的问题须说明原文依据与区别。写作过程中的目标余量不是额外硬性字数上限；符合明确范围且没有实际理解障碍时不能因预计将来超限而拒绝。纯粹替换正确词语、标题偏好或可选删句不列issues；每条理解障碍须指出读者无法判断的具体信息，不能仅因可能还可更简洁就拒绝。研究简报不是必须逐项展开的正文提纲，允许合并或删除细节。明确标为建议的操作建议不等于来源事实。`, context: reviewContext };
     await runtime.prompt(reviewConversation, "请独立审校当前作品的文本与证据。", undefined, "chat", undefined, reviewTask);
     // Earlier requests are review evidence, never an approval. This lets an
     // independent reviewer spot contradictory repair instructions and judge
@@ -453,13 +514,17 @@ ${researchEfficiency}
     const assistant = events.filter(event => event.kind === "harness.event").map(event => event.data as { type: string; data: { message?: { role: string; content: { type: string; text?: string }[] } } }).filter(event => event.type === "assistant/message").at(-1);
     const text = assistant?.data.message?.content.filter(block => block.type === "text").map(block => block.text).join("\n") ?? "";
     this.repo.append(reviewConversation.id, "review.output", { text, contentRevision: project.revision });
+    const stopped=this.repo.get('review_stop',reviewConversation.id)?.data;
+    if(stopped?.reason==='REVIEW_PROTOCOL_LIMIT')throw new StudioError('REVIEW_PROTOCOL_LIMIT','审校结构化提交连续失败，已停止并保留原始错误与检查点。',422);
     let decoded: unknown = this.repo.get("review_submission", reviewConversation.id)?.data;
     if (!decoded) throw new StudioError("REVIEW_RESPONSE_INVALID", "独立审校没有调用结构化提交工具，原始回答已保存，未放行。",422);
-    const parsed = z.object({ observations:editorialReviewSchema, issues: z.array(qualityIssueSchema), status: z.enum(["passed", "failed", "incomplete"]) }).strict().safeParse(decoded);
-    if (!parsed.success) throw new StudioError("REVIEW_RESPONSE_INVALID", `独立审校结构无效：${parsed.error.issues.map(issue => issue.path.join(".")).join(", ").slice(0, 600)}。原始回答已保存，未放行。`, 422);
+    const parsed = z.object({ observations:editorialReviewSchema, scores: editorialScoreSchema, issues: z.array(qualityIssueSchema), repairPlan:repairPlanSchema.optional(), status: z.enum(["passed", "failed", "incomplete"]) }).strict().safeParse(decoded);
+    if (!parsed.success) throw new StudioError("REVIEW_RESPONSE_INVALID", "独立审校结构无效，原始回答已保存，未放行。", 422, parsed.error.issues.map(issue => ({ path: issue.path.join(".") || "$", code: issue.code, message: issue.message })));
+    validateReviewFeedback(parsed.data);
     // A declared pass cannot overrule unresolved issues, including minor
     // factual/quotation faults. Preserve the report and continue repair.
-    const value = { ...parsed.data, status: parsed.data.status === "passed" && parsed.data.issues.length ? "failed" as const : parsed.data.status };
+    const totalScore = weightedScore(parsed.data.scores);
+    const value = { ...parsed.data, status: parsed.data.status === "passed" && (parsed.data.issues.length || totalScore < 90) ? "failed" as const : parsed.data.status };
     if(plan.mode==='delta'&&previous){
       const changed=new Set<string>(plan.changed);
       const current=new Set(value.issues.map(issue=>stableIssueKey(issue)));
@@ -474,21 +539,32 @@ ${researchEfficiency}
       const data = event.data as { callId: string; value: { name: string; content: string } };
       return { name: data.value.name, hash: createHash("sha256").update(data.value.content).digest("hex"), callId: data.callId, success: true as const };
     });
-    for (const required of ["draft-studio-editorial-v2", "draft-studio-quality", "grill-with-docs", "grilling", "domain-modeling", "humanizer-zh"]) if (!loads.some(load => load.name === required)) throw new StudioError("SKILL_NOT_LOADED", `独立审校没有实际加载 ${required}。`);
+    for (const required of textReviewSkills) if (!loads.some(load => load.name === required)) throw new StudioError("SKILL_NOT_LOADED", `独立审校没有实际加载 ${required}。`);
     const bundle = this.evidenceBundle(project.data);
     const report = validateReview({ contentRevision: project.revision, contentHash: project.data.contentHash, evidenceHash: project.data.evidenceHash ?? digest([]), reviewerSessionId: reviewConversation.sessionId, writerSessionId: input.writerSessionId, skillLoads: loads, issues: value.issues.map(issue=>({...issue,id:stableIssueKey(issue)})), coverage: { text: value.status!=="incomplete", images: false, video: false, audio: false, inspectedAssets: [], limitations: ["本轮仅审文本；图片、视频及真实听音未检查。", ...(!bundle?.supports.length ? ["项目没有已绑定的原文证据包，不允许交付。"] : [])] }, status: value.status === "passed" && !bundle?.supports.length ? "incomplete" : value.status });
     for (const issue of report.issues) this.validateReviewEvidence(project.data, issue.evidence);
     for (const issue of report.issues) if (!issue.quote || !`${project.data.title}\n${project.data.shortTitle ?? ""}\n${project.data.body}\n${project.data.shortBody ?? ""}\n${project.data.summary ?? ""}\n${(project.data.topics ?? []).map(tag => `#${tag}`).join(" ")}`.includes(issue.quote)) throw new StudioError("REVIEW_LOCATION_INVALID", "审校问题原句不在冻结作品中。", 422);
     const cardHash=this.repo.get("review_input",reviewConversation.id)!.data.editorialCardHash;
     const stale = this.repo.get<StudioProject>("project", input.projectId)?.revision !== input.revision || cardHash!==digest(this.repo.get("creative_brief",project.id)?.data??null);
-    this.repo.put("quality_report", reviewId, { ...report, reviewPolicy:REVIEW_POLICY,contextHash,reviewPlan:plan,editorialVersion:EDITORIAL_VERSION, editorialCardHash:cardHash, observations:value.observations, ...(value.status==="incomplete"?{checkpoint:this.repo.get('review_checkpoint',reviewConversation.id)?.data}:{}), projectId: project.id, stale, measurements, requirementsHash: digest(requirements), requirementIntentIds: requirements.map(item => item.intentId) }, 0);
+    const feedback=reviewFeedback(reviewId,{...report,scores:value.scores,totalScore,repairPlan:value.repairPlan??[],checkpoint:value.status==='incomplete'?this.repo.get('review_checkpoint',reviewConversation.id)?.data:undefined});
+    this.repo.put("quality_report", reviewId, { ...report, scores:value.scores, totalScore, repairPlan:value.repairPlan??[], feedback, reviewPolicy:REVIEW_POLICY,contextHash,reviewPlan:plan,editorialVersion:EDITORIAL_VERSION, editorialCardHash:cardHash, observations:value.observations, ...(value.status==="incomplete"?{checkpoint:this.repo.get('review_checkpoint',reviewConversation.id)?.data}:{}), projectId: project.id, stale, measurements, requirementsHash: digest(requirements), requirementIntentIds: requirements.map(item => item.intentId) }, 0);
     const cycle = this.quality.record(input.projectId, input.generation, reviewId, report, stale);
-    return { reportId: reviewId, report, stale, cycle, ...(stale ? { warning: "审校期间作品已更新，本报告仅留作历史记录，不能交付。" } : {}) };
+    if ('data' in cycle && cycle.data.status === 'stopped') {
+      const writer = this.repo.db.prepare('SELECT id FROM studio_conversations WHERE session_id=?').get(input.writerSessionId) as {id:string}|undefined;
+      const conversation = writer && this.repo.conversationById(writer.id);
+      if (conversation) {
+        new StudioExecutionBudget(this.repo).settle(conversation, 'quality_limit');
+        await runtime.cancel(conversation).catch(() => undefined);
+      }
+    }
+    return { reportId: reviewId, report:{...report,scores:value.scores,totalScore,repairPlan:value.repairPlan??[],checkpoint:value.status==='incomplete'?this.repo.get('review_checkpoint',reviewConversation.id)?.data:undefined}, feedback, stale, cycle, ...(stale ? { warning: "审校期间作品已更新，本报告仅留作历史记录，不能交付。" } : {}) };
     } catch(error) {
       if(!this.repo.get("quality_report",reviewId)){
         const partial=this.repo.get('review_checkpoint',reviewConversation.id)?.data;
         const incomplete={contentRevision:project.revision,contentHash:project.data.contentHash,evidenceHash:project.data.evidenceHash??digest([]),reviewerSessionId:reviewConversation.sessionId,writerSessionId:input.writerSessionId,skillLoads:[],issues:[],coverage:{text:false,images:false,video:false,audio:false,inspectedAssets:[],limitations:['审校中断，检查不完整，未通过。']},status:'incomplete' as const};
-        this.repo.put('quality_report',reviewId,{...incomplete,projectId:project.id,contextHash,reviewPolicy:REVIEW_POLICY,reviewPlan:plan,checkpoint:partial,stopReason:deadline.aborted?'stage_timeout':signal.aborted?'cancelled':this.repo.get('review_stop',reviewConversation.id)?.data.reason??'protocol_failure',editorialVersion:EDITORIAL_VERSION,editorialCardHash:this.repo.get('review_input',reviewConversation.id)?.data.editorialCardHash},0);
+        const errors=this.repo.get('review_error',reviewConversation.id)?.data;
+        const failure={code:error instanceof StudioError?error.code:deadline.aborted?'REVIEW_STAGE_TIMEOUT':'REVIEW_RESPONSE_INVALID',message:error instanceof Error?error.message:'审校中断。',first:errors?.first,last:errors?.last};
+        this.repo.put('quality_report',reviewId,{...incomplete,projectId:project.id,contextHash,reviewPolicy:REVIEW_POLICY,reviewPlan:plan,checkpoint:partial,error:failure,feedback:reviewFeedback(reviewId,{...incomplete,checkpoint:partial,error:failure}),stopReason:deadline.aborted?'stage_timeout':signal.aborted?'cancelled':this.repo.get('review_stop',reviewConversation.id)?.data.reason??'protocol_failure',editorialVersion:EDITORIAL_VERSION,editorialCardHash:this.repo.get('review_input',reviewConversation.id)?.data.editorialCardHash},0);
       }
       throw deadline.aborted?new StudioError('REVIEW_STAGE_TIMEOUT','审校达到阶段时限，检查点和未完成范围已保存，没有自动通过。',408):error;
     } finally { signal.removeEventListener("abort", cancel); await runtime.release(reviewConversation); }
@@ -506,14 +582,15 @@ ${researchEfficiency}
       return { project, conversation };
     });
   }
-  startProject(text: string, idempotencyKey: string, topicId?: string, generation?: GenerationSelection) {
+  startProject(text: string, idempotencyKey: string, topicId?: string, generation?: GenerationSelection, seriesContext?: string) {
     const message = z.string().trim().min(1).max(32000).parse(text);
     const selection = generationSchema.parse(generation ?? { channels: ["article"], outputs: defaultOutputs(), instruction: "" });
-    return this.repo.transaction(() => this.repo.once("project-start", idempotencyKey, digest({ message, topicId, selection }), () => {
+    return this.repo.transaction(() => this.repo.once("project-start", idempotencyKey, digest({ message, topicId, selection, ...(seriesContext ? { seriesContext } : {}) }), () => {
       const topic = topicId ? this.repo.get<{ title: string }>("topic", topicId) : undefined;
       if (topicId && !topic) throw new StudioError("NOT_FOUND", "选题不存在。", 404);
-      const created = this.createProject(topic?.data.title ?? "新的创作", "article", idempotencyKey, topicId);
-      const intent = this.accept(created.conversation, message, `${idempotencyKey}:intent`, [], "user", "goal", false, { kind: "generation", version: 1, instructions: generationInstructions(selection) });
+      const series = seriesContext ? JSON.parse(seriesContext) as { title: string; sequence: number; chapter: string } : undefined;
+      const created = this.createProject(topic?.data.title ?? (series ? `${series.title} · 第 ${series.sequence} 期：${series.chapter}` : "新的创作"), "article", idempotencyKey, topicId);
+      const intent = this.accept(created.conversation, message, `${idempotencyKey}:intent`, [], "user", "goal", false, { kind: "generation", version: 1, instructions: (seriesContext ? seriesInstructions : "") + generationInstructions(selection), ...(seriesContext ? { context: seriesContext } : {}) });
       this.repo.put("generation_request", intent.id, { projectId: created.project.id, sessionId: created.conversation.sessionId, selection, contentRevision: created.project.revision, intentId: intent.id }, 0);
       return created;
     }));
@@ -530,6 +607,7 @@ ${researchEfficiency}
       if (project.revision !== expectedRevision) throw new StudioError("VERSION_CONFLICT", "作品已有新版本，请保存并刷新后再生成。", 409);
       if (this.repo.executionStatus("project", id) !== "idle") throw new StudioError("GENERATION_BUSY", "小墨仍在处理当前作品，请等待结束或先停止，再开始新一轮生成。", 409);
       const conversation = this.repo.conversation("project", id);
+      this.quality.reset(id);
       const intent = this.accept(conversation, generationIntent(selection), `generation:${idempotencyKey}`, [], "user", "goal", false, { kind: "generation", version: 1, instructions: generationInstructions(selection) });
       this.repo.put("generation_request", intent.id, { projectId: id, sessionId: conversation.sessionId, selection, contentRevision: expectedRevision, intentId: intent.id }, 0);
       return { accepted: true, intentId: intent.id, sessionId: conversation.sessionId };
@@ -551,7 +629,7 @@ ${researchEfficiency}
     return { briefId: brief.id, revision: brief.revision, brief: brief.data, evidenceHash: project.evidenceHash, supports: brief.data.supports.map(ref => this.locate(ref)), refutes: brief.data.refutes.map(ref => this.locate(ref)), gaps: brief.data.gaps, searchHistory: brief.data.searchHistory, searchRecords: brief.data.searchRecords ?? [], readingRecords: brief.data.readingRecords ?? [], questions: (associations.questionVersions ?? []).map(ref => this.repo.version("research_question", ref.id, ref.revision)), claims: (associations.claimVersions ?? []).map(ref => this.repo.version("knowledge_claim", ref.id, ref.revision)) };
   }
   private sectionPayload(value: Record<string,unknown>) {
-    const {contentRevision,contentHash,evidenceHash,stale,...payload}=value; return payload;
+    const {contentRevision,contentHash,evidenceHash,stale,invalidatedBy,...payload}=value; return payload;
   }
   validateCreativeCard(projectId:string,raw:unknown) {
     const project=this.repo.get<StudioProject>("project",projectId);
@@ -559,7 +637,7 @@ ${researchEfficiency}
     const bundle=this.evidenceBundle(project.data);
     if(!bundle||!researchHandoffSchema.safeParse(bundle.brief.editorial).success)throw new StudioError("EDITORIAL_RESEARCH_REQUIRED","先按新版研究交接补研并绑定证据；旧简报不能直接创作。",422);
     if(bundle.brief.gaps.length||bundle.brief.editorial.unresolved.length)throw new StudioError("EDITORIAL_RESEARCH_REQUIRED","研究仍有影响判断的证据缺口，请补研或收窄后再创作。",422);
-    const card=creativeCardSchema.parse(raw);
+    const card=creativeCardSchema.parse(completeCardEvidence(raw));
     if(card.identity==="participant"&&!(this.repo.get("editorial_voice","author")?.data.examples as unknown[]|undefined)?.length)throw new StudioError("FIRSTHAND_UNCONFIRMED","请先由用户在作者表达中确认亲历范例，再使用参与者叙述。",422);
     if(card.identity==="participant"){
       const confirmed=(this.repo.get("editorial_voice","author")?.data.examples??[]) as {text:string;authorship:string}[];
@@ -568,14 +646,17 @@ ${researchEfficiency}
     }
     const refs=[...card.evidence,...card.firsthandEvidence,...card.titlePromises.flatMap(i=>i.evidence)];
     this.validateReviewEvidence(project.data,refs);
-    if(card.selectedTitle!==project.data.title)throw new StudioError("TITLE_PROMISE_MISMATCH","创作卡选定标题与作品标题不一致。",422);
-    for(const title of card.titlePromises)if(!project.data.body.includes(title.fulfillmentQuote))throw new StudioError("PROMISE_NOT_FULFILLED","标题兑现原句必须逐字来自当前正文。",422);
-    for(const point of card.emotionalMovement)if(!project.data.body.includes(point.quote))throw new StudioError("EMOTION_NOT_GROUNDED","情绪观察必须落在正文真实原句。",422);
-    for(const promise of card.surfacePromises){
-      if(!project.data.body.includes(promise.fulfillmentQuote))throw new StudioError("PROMISE_NOT_FULFILLED","跨形态承诺的兑现原句不在正文。",422);
-      if(["shortTitle","summary","shortBody"].includes(promise.surface)&&!(String(project.data[promise.surface as keyof StudioProject]??"")).includes(promise.quote))throw new StudioError("TITLE_PROMISE_MISMATCH","跨形态承诺引用与已保存文字不一致。",422);
-    }
-    for(const field of ["shortTitle","summary","shortBody"] as const)if(project.data[field]&&!card.surfacePromises.some(p=>p.surface===field&&p.quote===project.data[field]))throw new StudioError("TITLE_PROMISE_MISMATCH",`创作卡须核对完整${field}承诺。`,422);
+    const issues: StudioError['issues'] = [];
+    const bodyQuote=(path:string,quote:string,code:string,message:string)=>{if(!project.data.body.includes(quote))issues.push({path,code,message,actual:quote,expected:'project_read.body 中连续逐字原句；即使 surface=shortBody，fulfillmentQuote 仍须来自长正文，不能取短正文或自行改写。'});};
+    if(card.selectedTitle!==project.data.title)issues.push({path:'selectedTitle',code:'TITLE_PROMISE_MISMATCH',message:'创作卡选定标题与作品标题不一致。',actual:card.selectedTitle,expected:project.data.title});
+    card.titlePromises.forEach((title,index)=>bodyQuote(`titlePromises.${index}.fulfillmentQuote`,title.fulfillmentQuote,'PROMISE_NOT_FULFILLED','标题兑现原句必须逐字来自当前正文。'));
+    card.emotionalMovement.forEach((point,index)=>bodyQuote(`emotionalMovement.${index}.quote`,point.quote,'EMOTION_NOT_GROUNDED','情绪观察必须落在正文真实原句。'));
+    card.surfacePromises.forEach((promise,index)=>{
+      bodyQuote(`surfacePromises.${index}.fulfillmentQuote`,promise.fulfillmentQuote,'PROMISE_NOT_FULFILLED','跨形态承诺的兑现原句不在正文。');
+      if(["shortTitle","summary","shortBody"].includes(promise.surface)&&!(String(project.data[promise.surface as keyof StudioProject]??"")).includes(promise.quote))issues.push({path:`surfacePromises.${index}.quote`,code:'TITLE_PROMISE_MISMATCH',message:`引用须逐字来自 project_read.${promise.surface}。`,actual:promise.quote});
+    });
+    for(const field of ["shortTitle","summary","shortBody"] as const)if(project.data[field]&&!card.surfacePromises.some(p=>p.surface===field&&p.quote===project.data[field]))issues.push({path:'surfacePromises',code:'TITLE_PROMISE_MISMATCH',message:`创作卡须核对完整${field}承诺；至少一项 surface=${field} 的 quote 必须等于已保存完整字段，不是节选。`,expected:project.data[field]});
+    if(issues.length)throw new StudioError(issues[0].code,issues.map(issue=>`${issue.path}: ${issue.message}`).join('\n'),422,issues);
     return card;
   }
   requireEditorial(projectId:string){
@@ -611,6 +692,25 @@ ${researchEfficiency}
       if (!allowed.some(item => item.documentId === ref.documentId && item.documentVersion === ref.documentVersion && item.paragraphId === ref.paragraphId)) throw new StudioError("INVALID_EVIDENCE", "审校引用不属于冻结证据包，需由创作会话补研后重新审校。", 422);
     }
   }
+  /** Explicit revalidation creates a new revision-bound reference; original
+   * bytes, provenance, invalidation and review history stay immutable. */
+  async reuseProjectImage(projectId:string,assetId:string,expectedRevision:number,reason:string,idempotencyKey:string) {
+    this.repo.assertActive('project',projectId);
+    const project=this.repo.get<StudioProject>('project',projectId),visual=this.repo.get('visual_spec',projectId);
+    if(!project||project.revision!==expectedRevision||!visual||visual.data.stale||visual.data.contentRevision!==expectedRevision)throw new StudioError('VERSION_CONFLICT','作品或视觉规格已更新，请重新核对图片。',409);
+    if(reason.trim().length<10)throw new StudioError('IMAGE_REUSE_REASON','须说明已核对图片与当前正文仍然相符的具体原因。',422);
+    const {asset,bytes}=await this.artifacts.read(assetId);
+    if(asset.data.ownerType!=='project'||asset.data.ownerId!==projectId||!asset.data.mime.startsWith('image/')||!['cover','illustration'].includes(asset.data.role))throw new StudioError('IMAGE_REUSE_SCOPE','只能复用本作品的封面或插图。',422);
+    const provenance=this.repo.get('media_provenance',`image:${assetId}`);
+    if(provenance?.data.model!=='gpt-image-2')throw new StudioError('IMAGE_REUSE_PROVENANCE','图片缺少 GPT Image 生成来源，不能用作恢复素材。',422);
+    const restored=await this.artifacts.save({ownerType:'project',ownerId:projectId,bytes,extension:'png',mime:asset.data.mime,role:asset.data.role,title:asset.data.title,sourceRevision:expectedRevision,width:asset.data.width,height:asset.data.height,format:asset.data.format,idempotencyKey:`image-reuse:${idempotencyKey}:${assetId}:${expectedRevision}`});
+    return this.repo.transaction(()=>{
+      if(this.repo.get('project',projectId)?.revision!==expectedRevision||this.repo.get('visual_spec',projectId)?.revision!==visual.revision)throw new StudioError('VERSION_CONFLICT','复用期间作品已更新，新素材未绑定到排版。',409);
+      const id=`image:${restored.id}`;
+      if(!this.repo.get('media_provenance',id))this.repo.put('media_provenance',id,{...provenance.data,assetId:restored.id,contentRevision:expectedRevision,visualRevision:visual.revision,reusedFromAssetId:assetId,revalidationReason:reason,visualReview:'not_verified'},0);
+      return {assetId:restored.id,reusedFromAssetId:assetId,contentRevision:expectedRevision,visualReview:'not_verified',generated:false};
+    });
+  }
   saveArticle(id: string, title: string, body: string, expectedRevision: number, origin: "user" | "agent" = "user", shortTitle?: string, topics?: string[], shortBody?: string, summary?: string) {
     return this.repo.transaction(() => {
       this.repo.assertActive("project", id);
@@ -632,6 +732,18 @@ ${researchEfficiency}
         }
         for (const section of this.repo.scan("scene_variant",{projectId:id})) if (!section.data.stale && section.data.contentRevision === old.revision) this.repo.put("scene_variant",section.id,{...section.data,contentRevision:project.revision,contentHash:project.data.contentHash},section.revision);
         for (const asset of this.repo.scan("asset",{ownerType:"project",ownerId:id,stale:false})) if (asset.data.sourceRevision === old.revision && !String(asset.data.role).startsWith("stage_") && !["article_delivery","short_body_delivery","summary_delivery","delivery_bundle","delivery_manifest"].includes(String(asset.data.role))) this.repo.put("asset",asset.id,{...asset.data,sourceRevision:project.revision},asset.revision);
+      } else if (old.data.body === body && (old.data.shortBody ?? "") === briefBody && (old.data.summary ?? "") === abstract && (old.data.shortTitle ?? "") === short && JSON.stringify(old.data.topics ?? []) === JSON.stringify(tags)) {
+        // A title edit must not erase existing pictures or paragraph placement.
+        // Keep the files visible while marking their embedded title for review;
+        // creative/review/visual contracts still require renewal.
+        const layout=this.repo.get<SavedComposition>("composition",id);
+        this.invalidateProject(id, project.revision, "content updated");
+        for(const asset of this.repo.scan("asset",{ownerType:"project",ownerId:id,stale:true})) if(asset.data.sourceRevision===old.revision && asset.data.invalidatedBy===project.revision && String(asset.data.mime).startsWith("image/")) this.repo.put("asset",asset.id,{...asset.data,sourceRevision:project.revision,stale:false,reason:undefined,invalidatedBy:undefined,...(asset.data.role==="cover"?{titleNeedsReview:true}: {})},asset.revision);
+        const staleLayout=this.repo.get<SavedComposition>("composition",id);
+        if(layout && !layout.data.stale && layout.data.contentRevision===old.revision && staleLayout) {
+          const retained=currentComposition(this.repo,id,project.revision,body,layout.data.value);
+          this.repo.put("composition",id,{...staleLayout.data,value:retained,contentRevision:project.revision,contentHash:project.data.contentHash,stale:false},staleLayout.revision);
+        }
       } else this.invalidateProject(id, project.revision, "content updated");
       return project;
     });
@@ -645,7 +757,9 @@ ${researchEfficiency}
       try { if (layout.data.contentHash !== project.data.contentHash) throw new Error("content changed"); validateComposition(this.repo, id, layout.data.contentRevision, project.data.body, layout.data.value); }
       catch { layout = { ...layout, data: { ...layout.data, stale: true } }; }
     }
-    return { projectId: id, layout: layout ?? null, title: project.data.title, shortTitle: project.data.shortTitle ?? "", shortBody: project.data.shortBody ?? "", summary: project.data.summary ?? "", topics: project.data.topics ?? [], body: project.data.body, contentRevision: project.revision, contentHash: project.data.contentHash };
+    const coverIds = layout && !layout.data.stale ? [layout.data.value.coverPortrait,layout.data.value.coverLandscape,layout.data.value.coverToutiao,layout.data.value.coverToutiaoList].filter((value): value is string => Boolean(value)) : [];
+    const coverTitleNeedsReview = coverIds.some(assetId => this.repo.get("asset",assetId)?.data.titleNeedsReview === true);
+    return { projectId: id, layout: layout ?? null, title: project.data.title, shortTitle: project.data.shortTitle ?? "", shortBody: project.data.shortBody ?? "", summary: project.data.summary ?? "", topics: project.data.topics ?? [], body: project.data.body, contentRevision: project.revision, contentHash: project.data.contentHash, coverTitleNeedsReview };
   }
   /** A usable local edition is independent of approval; never change the
    * content revision just to record an export or claim unchecked media passed. */
@@ -655,7 +769,7 @@ ${researchEfficiency}
   }
   async saveDraft(id: string, expectedRevision: number, key: string, approvedReportId?: string) {
     const current = this.composition(id), project = this.repo.get<StudioProject>("project", id)!;
-    if (project.revision !== expectedRevision) throw new StudioError("VERSION_CONFLICT", "作品已更新，请读取最新版本。", 409);
+    if (project.revision !== expectedRevision) throw new StudioError("VERSION_CONFLICT", `作品正文版本为 ${project.revision}，收到 ${expectedRevision}；delivery_save 的 expectedRevision 应使用 project_read 或 workflow_prepare 的作品版本，不是排版版本。`, 409);
     if (!project.data.body.trim() && !project.data.shortBody?.trim() && !project.data.summary?.trim() && !current.layout) throw new StudioError("DRAFT_EMPTY", "尚无正文或素材可保存。", 422);
     const operation = `draft:${id}`, fingerprint = digest({ expectedRevision, approvedReportId });
     const existing = this.repo.operation(operation, key, fingerprint); if (existing) return existing;
@@ -741,10 +855,36 @@ ${researchEfficiency}
       return { run, conversation: this.repo.conversation("research", run.id) };
     });
   }
+  /** Start a clean research round from the latest saved brief without reusing
+   * the old round's review quota or session. Source evidence remains immutable. */
+  reopenResearchRound(sourceRunId: string, idempotencyKey: string) {
+    const source = this.repo.get<any>("research", sourceRunId);
+    if (!source) throw new StudioError("NOT_FOUND", "研究记录不存在。", 404);
+    if (this.repo.get("hotspot_run", sourceRunId) || this.repo.get("source_recognition", sourceRunId) || source.data.purpose) throw new StudioError("RESEARCH_KIND", "此入口仅用于选题研究。", 422);
+    const brief = [...this.repo.scan<any>("brief", { ownerId: sourceRunId })].sort((a,b) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id))[0];
+    if (!brief) throw new StudioError("RESEARCH_BRIEF_MISSING", "当前研究没有可复用的简报。", 422);
+    const fields = Object.fromEntries(Object.keys(briefSchema.shape).map(key => [key, brief.data[key]]));
+    const fingerprint = digest({ sourceRunId, briefId: brief.id, briefRevision: brief.revision });
+    return this.repo.once("research-reopen", idempotencyKey, fingerprint, () => {
+      const target = this.createResearch(`续审：${source.data.question ?? source.data.title}`, `research-reopen:${idempotencyKey}`, source.data.budget ?? researchBudget);
+      const questionVersions = (brief.data.questionIds ?? []).map((id: string) => {
+        const sourceId = id.startsWith(`${sourceRunId}:`) ? id : `${sourceRunId}:${id}`, old = this.repo.get<any>("research_question", sourceId);
+        if (!old || old.data.ownerId !== sourceRunId) throw new StudioError("QUESTION_MISSING", "原简报关联的研究问题不存在。", 422);
+        const newId = `${target.run.id}:${sourceId.slice(sourceRunId.length + 1)}`;
+        const saved = this.repo.put("research_question", newId, { ...old.data, ownerId: target.run.id, conversationId: target.conversation.id }, 0);
+        return { id: saved.id, revision: saved.revision };
+      });
+      const copied = this.repo.put("brief", randomUUID(), { ...fields, ...(brief.data.questionIds ? { questionIds: questionVersions.map((q: {id:string}) => q.id) } : {}), ownerId: target.run.id, researchRunId: target.run.id, evidenceHash: brief.data.evidenceHash ?? digest([...(brief.data.supports ?? []), ...(brief.data.refutes ?? [])]), questionVersions, claimVersions: brief.data.claimVersions ?? [], searchRecords: brief.data.searchRecords ?? [], readingRecords: brief.data.readingRecords ?? [], reopenedFrom: { runId: sourceRunId, briefId: brief.id, briefRevision: brief.revision } }, 0);
+      const task: TaskPrompt = { kind: "research-reopen", version: 1, instructions: "这是已有研究成果的新审校轮次。先 research_brief_read 读取当前复制的简报，不重复原研究；核对 evidence、标题和确定性门槛。然后调用 topic_review_submit，读取独立审校结果；通过后调用 topic_submit 入池。若审校仍发现证据或边界问题，保留 needs_research，不绕过门禁。", context: JSON.stringify({ sourceRunId, sourceBriefId: brief.id, sourceBriefRevision: brief.revision, newBriefId: copied.id, newBriefRevision: copied.revision }) };
+      this.accept(target.conversation, `请继续这份研究的独立审校并完成入池：读取复制的简报 ${copied.id}（revision ${copied.revision}），不要重复已完成的资料研究。`, `${idempotencyKey}:intent`, [], "user", "goal", false, task);
+      return { run: target.run, conversation: target.conversation, brief: copied, source: { runId: sourceRunId, briefId: brief.id, revision: brief.revision } };
+    });
+  }
   recognizeSources(ids: string[], idempotencyKey: string) {
     return this.repo.once("source-recognition-batch", idempotencyKey, digest(ids), () => this.repo.transaction(() => {
       const batchId = randomUUID();
-      const items = [...new Set(ids)].map(id => {
+      const skipped=ids.includes('aihot')?[{id:'aihot',reason:'已通过官方 MCP 接入；六类连接在 AIHot 卡片检测，不创建全文规则识别任务。'}]:[];
+      const items = [...new Set(ids)].filter(id=>id!=='aihot').map(id => {
         const feed = this.repo.get<SourceFeed>("source_feed", id); if (!feed) throw new StudioError("NOT_FOUND", "信源不存在。", 404);
         const active = [...this.repo.scan<Recognition>("source_recognition", { sourceId: id })].find(item => [...this.repo.scan<StudioJob>("job", { ownerId: item.id, kind: "source_recognition" })].some(job => ["queued", "running", "waiting", "cancelling"].includes(job.data.state)));
         if (active) return active;
@@ -753,7 +893,7 @@ ${researchEfficiency}
         const job = this.jobs.submit({ kind: "source_recognition", ownerType: "research", ownerId: target.run.id, input: { runId: target.run.id }, config: { publicOnly: true, maxInspections: 3, maxTrials: 3, maxMinutes: 10 } }, `source:${batchId}:${id}`);
         return this.repo.put<Recognition>("source_recognition", record.id, { ...record.data, jobId: job.id }, record.revision);
       });
-      return { batchId, items };
+      return { batchId, items, skipped };
     }));
   }
   cancelJob(id: string) {
@@ -917,6 +1057,7 @@ ${researchEfficiency}
   }
   /** Returns only after durable admission. Runtime dispatch is asynchronous. */
   accept(conversation: Conversation, text: string, idempotencyKey: string, attachments: ContentBlock[] = [], source: "user" | "job" = "user", mode: ExecutionMode = "chat", sourceAdmission = false, task?: TaskPrompt): import("./repository").RecordEntry<Intent> {
+    if(source==='user'&&!text.trim()&&!attachments.length)throw new StudioError('EMPTY_MESSAGE','请输入内容或添加附件后发送。',400);
     if (this.repo.isDeleted(conversation.ownerType, conversation.ownerId)) throw new StudioError("NOT_FOUND", "作品已删除，不能继续执行。", 404);
     if (this.closing) throw new StudioError("HOST_CLOSING", "服务正在停止，未受理新输入。", 503);
     if (this.repo.get('conversation_archive',conversation.id)) throw new StudioError('SESSION_ARCHIVED','此对话已归档，请在新对话继续。');
@@ -939,9 +1080,24 @@ ${researchEfficiency}
     // Freeze at admission, before dispatch/restart can observe later edits.
     this.personaBinding(conversation);
     const input = this.repo.once(`intent:${conversation.id}`, idempotencyKey, fingerprint, () => {
-      if(source==='user'||maintenance&&idempotencyKey===`source:${conversation.ownerId}:intent`) new StudioExecutionBudget(this.repo).start(conversation);
       const message = createUserMessage({ content: [{ type: "text", text }, ...attachments], source: source === "user" || task ? { kind: "user" } : { kind: "draft-studio-internal", form: "notice" } });
       const saved = this.repo.put("intent", randomUUID(), { conversation, text, message, state: "queued", source, mode: maintenance && source === "user" ? "goal" : mode, ...(task ? { task } : {}) }, 0);
+      if(source==='user') {
+        const budget=new StudioExecutionBudget(this.repo),previous=budget.status(conversation);
+        this.repo.resetUsage(conversation.ownerId,saved.id);
+        const round=budget.restart(conversation),oldRound=this.repo.get('user_work_round',conversation.ownerId);
+        this.repo.put('user_work_round',conversation.ownerId,{intentId:saved.id,conversationId:conversation.id,startedAt:round.data.startedAt},oldRound?.revision??0);
+        const history=this.repo.get('budget_round_history',saved.id)!;
+        this.repo.put('budget_round_history',history.id,{...history.data,execution:previous,qualityCycle:this.repo.get('quality_cycle',conversation.ownerId)?.data,researchExecution:this.repo.get('research_execution',conversation.ownerId)?.data},history.revision);
+        if(conversation.ownerType==='project')this.quality.restartForMessage(conversation.ownerId);
+        else if(!maintenance&&!this.repo.get('skill_maintenance',conversation.ownerId)) {
+          const run=this.repo.get('research',conversation.ownerId);
+          if(run)this.repo.put('research',run.id,{...run.data,status:'running',finishedAt:undefined,stopReason:undefined},run.revision);
+          this.researchClock.settle(conversation.ownerId,'new_user_round');
+          this.researchClock.start(conversation.ownerId,round.data.startedAt);
+        }
+        this.repo.append(conversation.id,'work.round_started',{intentId:saved.id,reason:'new_user_message',startedAt:round.data.startedAt});
+      } else if(maintenance&&idempotencyKey===`source:${conversation.ownerId}:intent`)new StudioExecutionBudget(this.repo).start(conversation);
       if (task || source === "user") bindTaskPrompt(this.repo, conversation, String(message.id), task);
       this.repo.append(conversation.id, "input.accepted", { text, messageId: message.id, source: task ? "user" : source }, `input:${idempotencyKey}`);
       return saved;
@@ -957,13 +1113,16 @@ ${researchEfficiency}
   }
   async uploadAttachment(conversation: Conversation, input: { type: "image" | "file"; data: string; name?: string; mediaType?: string }) {
     const runtime = await this.getRuntime(), store = runtime.ctx.attachments as StudioAttachments;
-    if (!input.data || input.data.length > 700000 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(input.data)) throw new StudioError("ATTACHMENT_ENCODING", "附件须为有效编码且不超过 512KB。", 422);
+    const maximum = input.type === 'image' ? 8 * 1024 * 1024 : 512 * 1024;
+    if (!input.data || input.data.length > 4 * Math.ceil(maximum / 3) || input.data.length % 4 || /[^A-Za-z0-9+/=]/.test(input.data)) throw new StudioError("ATTACHMENT_ENCODING", "附件须为有效base64；图片最多8MB，文本附件最多512KB。", 422);
+    const decoded = Buffer.from(input.data, 'base64');
+    if (decoded.length > maximum || decoded.toString('base64') !== input.data) throw new StudioError("ATTACHMENT_ENCODING", "附件base64编码无效或超过大小限制。", 422);
     if (input.type === "image") {
       if (!["image/png", "image/jpeg", "image/webp", "image/gif"].includes(input.mediaType ?? "")) throw new StudioError("ATTACHMENT_TYPE", "图片格式不受支持。", 422);
-      const attachment = await store.saveImage({ data: Buffer.from(input.data, "base64"), name: input.name, mediaType: input.mediaType as ImageAttachmentRef["mediaType"] });
+      const attachment = await store.saveImage({ data: decoded, name: input.name, mediaType: input.mediaType as ImageAttachmentRef["mediaType"] });
       return store.link(conversation, { type: "image", attachment });
     }
-    const attachment = await store.saveFile({ data: Buffer.from(input.data, "base64"), name: input.name });
+    const attachment = await store.saveFile({ data: decoded, name: input.name });
     return store.link(conversation, { type: "file", attachment });
   }
   async messageAttachments(conversation: Conversation, refs: { type: "image" | "file"; attachmentId: string }[]): Promise<ContentBlock[]> {
@@ -1156,6 +1315,7 @@ ${researchEfficiency}
     const tick = () => {
       void this.engine.tick(Number(process.env.PORT || 8794)).catch(() => undefined);
       try { this.scheduler.tick(); } catch { /* persisted research schedule remains due */ }
+      try { this.series.tick(); } catch { /* persisted series remains recoverable */ }
       try { this.collection.tick(); } catch { /* persisted collection schedule remains due */ }
       try { this.hotspots.tick(); } catch { /* persisted hotspot schedule remains due */ }
       try { this.knowledgeBuilding.tick(); } catch { /* pending versions remain discoverable */ }
@@ -1175,7 +1335,14 @@ ${researchEfficiency}
     const input = _input as Partial<VoiceInput> | undefined;
     const result=data.result as {plan?:{duration:number;scenes:unknown[];frames:unknown[];coverage:unknown};[key:string]:unknown}|undefined;
     const compactResult=job.data.kind==='video_render'&&result?.plan?{...result,plan:{duration:result.plan.duration,sceneCount:result.plan.scenes?.length,frameCount:result.plan.frames?.length,coverage:result.plan.coverage},guidance:'完整工程与采样清单已保存，不回灌全部字幕、帧ID和场景代码。'}:result;
-    return { ...job, data: { ...data, result:compactResult, checkpoint: data.checkpoint ? { available: true } : undefined }, target: { sceneId: input?.sceneId, contentRevision: input?.contentRevision, scriptRevision: input?.scriptRevision }, retry: this.jobs.retryStatus(job) };
+    return { ...job, data: { ...data, result:job.data.kind==='quality_review'?this.reviewJobResult(job):compactResult, checkpoint: data.checkpoint ? { available: true } : undefined }, target: { sceneId: input?.sceneId, contentRevision: input?.contentRevision, scriptRevision: input?.scriptRevision }, retry: this.jobs.retryStatus(job) };
+  }
+  private reviewJobResult(job:RecordEntry<StudioJob>) {
+    const input=job.data.input as {revision?:number;writerSessionId?:string},saved=job.data.result as Record<string,any>|undefined;
+    const checkpoint=job.data.checkpoint as {reportId?:string}|undefined;
+    const reportId=saved?.reportId??checkpoint?.reportId;
+    const report=reportId?this.repo.get('quality_report',reportId):['failed','interrupted','cancelled'].includes(job.data.state)&&input.writerSessionId&&input.revision!==undefined?this.repo.list('quality_report',{equals:{projectId:job.data.ownerId,writerSessionId:input.writerSessionId,contentRevision:input.revision},limit:10}).items.find(r=>r.createdAt>=job.createdAt&&r.createdAt<=job.updatedAt):undefined;
+    return report?{...saved,reportId:report.id,report:report.data,feedback:reviewFeedback(report.id,report.data),state:job.data.state,error:job.data.error,errorCode:job.data.errorCode}:saved??{state:job.data.state,error:job.data.error,errorCode:job.data.errorCode};
   }
   /** Maintenance only: restore existing paid voices without model calls or new synthesis. */
   async recoverExistingVoices(projectId: string, sceneIds: string[]) {
@@ -1228,7 +1395,8 @@ ${researchEfficiency}
       if (!selected) gaps.push(`场景 ${scene.id} 缺当前口播音频/时间戳`);
       else scenes.push({...scene,audioAssetId:selected.audioAssetId,timestampAssetId:selected.timestampAssetId});
     }
-    const layout=this.composition(projectId).layout?.data.value;
+    const composition=this.composition(projectId).layout,compositionRevision=composition?.revision??0;
+    const layout=composition?.data.value;
     let coverAssetId=(orientation==='portrait'?layout?.coverPortrait:layout?.coverLandscape)??undefined;
     const format=orientation==='portrait'?'cover_portrait':'cover_landscape';
     // A completed cover is usable before the agent writes its layout binding.
@@ -1246,11 +1414,12 @@ ${researchEfficiency}
     const dependencies=await dependencyHealth(renderer);
     const missingDependencies=dependencies.filter(item=>!item.available).map(item=>item.name);
     const jobs=this.repo.list<StudioJob>('job',{equals:{ownerType:'project',ownerId:projectId},limit:40}).items.filter(j=>['image_generate','video_render'].includes(j.data.kind)).slice(0,12).map(j=>this.jobSummary(j));
-    return {projectId,renderer,contentRevision:project.revision,compositionRevision:this.repo.get('composition',projectId)?.revision??0,scriptRevision:script?.revision,sectionRevision:variant?.revision,orientation,scenes,coverAssetId,jobs,gaps,dependencies,ready:gaps.length===0&&!missingDependencies.length,nextAction:gaps.length? '只补齐所列缺口，不重写正文或重复生成已就绪语音。已存在的完整Job ID见jobs；后台未完成用job_wait让出，不猜ID。':missingDependencies.length?'先修复渲染依赖，不重复生成内容或媒体。':'调用video_render_submit，仅传orientation和版本即可。'};
+    if(this.repo.get('project',projectId)?.revision!==project.revision||this.repo.get('scene_variant',`${projectId}:${orientation}`)?.revision!==variant?.revision||this.repo.get('video_script',projectId)?.revision!==script?.revision||(this.repo.get('composition',projectId)?.revision??0)!==compositionRevision)gaps.push('准备期间内容或素材绑定已改变，请重新video_prepare');
+    return {projectId,renderer,contentRevision:project.revision,compositionRevision,scriptRevision:script?.revision,sectionRevision:variant?.revision,orientation,scenes,coverAssetId,jobs,gaps,dependencies,ready:gaps.length===0&&!missingDependencies.length,nextAction:gaps.length? '只补齐所列缺口，不重写正文或重复生成已就绪语音。已存在的完整Job ID见jobs；后台未完成用job_wait让出，不猜ID。':missingDependencies.length?'先修复渲染依赖，不重复生成内容或媒体。':'调用video_render_submit，仅传orientation和版本即可。'};
   }
   async saveVideoScene(projectId: string, orientation: 'portrait' | 'landscape', code: string | {renderer:'storyboard';storyboard:Storyboard}, expectedRevision: number, expectedContentRevision: number, idempotencyKey: string) {
     const chat=this.repo.conversation('project',projectId);
-    const value=typeof code==='string'?{orientation,sceneCode:code}:{orientation,...code};
+    const value=typeof code==='string'?{orientation,renderer:'manimgl',sceneCode:code}:{orientation,...code};
     return this.buildTools(chat).scene_save.execute({value,expectedRevision,expectedContentRevision,idempotencyKey},new AbortController().signal);
   }
   async renderCurrentVideo(projectId: string, orientation: 'portrait' | 'landscape', expectedRevision: number, sectionRevision: number, idempotencyKey: string) {
@@ -1284,7 +1453,9 @@ ${researchEfficiency}
     return { ...native, ...Object.fromEntries(Object.entries(this.skillMaintenanceTools()).map(([name, tool]) => [name, tool.description])) };
   }
   personaBinding(conversation: Conversation): PersonaBinding {
-    return this.persona.bind(conversation, this.capabilityArea(conversation), Object.keys(this.toolCatalog()));
+    const binding = this.persona.bind(conversation, this.capabilityArea(conversation), Object.keys(this.toolCatalog()));
+    // Derived read capability also works in existing immutable skill snapshots.
+    return binding.tools.some(name => ['asset_read','attachment_read','media_inspect'].includes(name)) ? { ...binding, tools: [...new Set([...binding.tools, 'image_view'])] } : binding;
   }
   private bindReviewPersona(conversation: Conversation, writerSessionId: string) {
     const writer = this.repo.db.prepare("SELECT id FROM studio_conversations WHERE session_id=?").get(writerSessionId) as { id: string } | undefined;
@@ -1326,25 +1497,41 @@ ${researchEfficiency}
       skill_create: tool("在 Home/skills 新建技能及合法 SKILL.md；不覆盖旧技能。", { name: key, description: z.string().min(1).max(1000), content: z.string().max(60000) }, false, args => this.persona.create(args.name, args.description, args.content)),
     };
   }
+  private workReportTools(conversation: Conversation): Record<string, ToolSpec> {
+    const schema = z.object({ status: z.enum(["completed", "incomplete"]), summary: z.string().trim().min(1).max(2000), reason: z.string().trim().max(2000).optional(), remaining: z.array(z.string().trim().min(1).max(500)).max(30).default([]) }).strict().superRefine((value,ctx) => { if (value.status === "incomplete" && !value.reason) ctx.addIssue({code:"custom",path:["reason"],message:"未完成时须说明原因。"}); if (value.status === "completed" && value.remaining.length) ctx.addIssue({code:"custom",path:["remaining"],message:"尚有未完成工作时不能报告已完成。"}); });
+    return { work_status_report: { description: "工作结束前报告本轮实际完成情况；未完成须写明原因和剩余事项。报告不替代审校、交付或任务状态。", schema: schema as unknown as z.ZodObject, readOnly: false, execute: async (raw, signal) => {
+      signal.throwIfAborted(); const value=schema.parse(raw), budget=new StudioExecutionBudget(this.repo).status(conversation);
+      if (!budget || ['new_user_round','new_conversation'].includes(budget.reason??'')) throw new StudioError("WORK_REPORT_INACTIVE", "没有可报告的工作轮次，无法提交状态报告。", 409);
+      if (value.status === "completed" && this.repo.db.prepare("SELECT 1 FROM studio_records WHERE kind='job' AND status IN ('queued','running','waiting','cancelling') AND json_extract(data,'$.ownerType')=? AND json_extract(data,'$.ownerId')=? LIMIT 1").get(conversation.ownerType,conversation.ownerId)) throw new StudioError("WORK_STILL_RUNNING", "仍有后台工作未结束，不能报告全部完成。", 409);
+      const id=`${conversation.id}:${budget.startedAt}`, old=this.repo.get<WorkReport>("work_report",id);
+      const saved=this.repo.put<WorkReport>("work_report",id,{ownerType:conversation.ownerType,ownerId:conversation.ownerId,conversationId:conversation.id,startedAt:budget.startedAt,...value},old?.revision??0);
+      return {status:saved.data.status,summary:saved.data.summary,reason:saved.data.reason,remaining:saved.data.remaining};
+    } } };
+  }
   tools(conversation: Conversation): Record<string, ToolSpec> {
     const cached = this.scopedTools.get(conversation.id);
     if (cached) return cached;
-    const base = this.buildTools(conversation), tools={...base,...buildWorkflowTools(this,conversation,base)}, binding = this.personaBinding(conversation);
-    const buildAllowed = new Set(["web_read", "web_search", "knowledge_search", "knowledge_entity_read", "knowledge_entity_save", "knowledge_relation_save", "knowledge_build_status", "knowledge_build_document_finish", "document_read", "project_read", "research_finish", "progress_read", "progress_update"]);
-    const hotspotAllowed = new Set(["web_read", "web_search", "hotspot_boards", "hotspot_topics_save", "hotspot_article_save", "hotspot_status", "project_read", "document_read", "research_finish", "progress_read", "progress_update"]);
-    // Inspecting already saved work cannot incur a new model/network call.
-    // Keep external search, waits and all mutations behind the execution budget.
+    const base = this.buildTools(conversation), tools={...base,...buildWorkflowTools(this,conversation,base),...this.workReportTools(conversation)}, binding = this.personaBinding(conversation);
+    const buildAllowed = new Set(["image_view", "aihot_query", "work_status_report", "web_read", "web_search", "knowledge_search", "knowledge_entity_read", "knowledge_entity_save", "knowledge_relation_save", "knowledge_build_status", "knowledge_build_document_finish", "document_read", "project_read", "research_finish", "progress_read", "progress_update"]);
+    const hotspotAllowed = new Set(["image_view", "aihot_query", "work_status_report", "web_read", "web_search", "hotspot_boards", "hotspot_topics_save", "hotspot_article_save", "hotspot_status", "project_read", "document_read", "research_finish", "progress_read", "progress_update"]);
+    // Local reads stay available after a stop. image_view is a paid read and
+    // explicitly shares the execution admission and parent model budget.
     const localReads = new Set(["attachment_read", "project_read", "composition_read", "asset_list", "asset_read", "document_read", "progress_read", "job_read", "quality_report_read", "video_inspection_read", "video_prepare", "hotspot_status",...workflowTools.filter(name=>tools[name]?.readOnly)]);
     // Do not advertise tools that cannot apply to this object. Keep search,
     // evidence and knowledge tools in every work area.
-    const objectAllows=(name:string)=>conversation.ownerType==='project'
+    const planning = Boolean(this.series.planningContext(conversation.ownerId));
+    const planningAllowed = new Set(["image_view", "project_read", "workflow_prepare", "tool_contract_read", "series_outline_save", "series_plan_patch", "research_finish", "web_search", "web_read", "knowledge_search", "knowledge_wiki_read", "knowledge_entity_read", "document_read", "progress_read", "progress_update", "work_status_report"]);
+    const objectAllows=(name:string)=>(!name.startsWith("series_") || name === "series_memory_save" && conversation.ownerType === "project" && Boolean(this.series.projectSnapshot(conversation.ownerId)) || planning) && (!planning || planningAllowed.has(name)) && (conversation.ownerType==='project'
       ? !/^(topic_|hotspot_|project_create$|research_finish$)/.test(name)
-      : !/^(media_prepare$|image_submit$|voice_submit$|article_|composition_|channel_|image_|voice_|video_|visual_|scene_|media_|delivery_|project_evidence_|conversation_new$|creative_brief_)/.test(name);
-    const scoped = Object.fromEntries(Object.entries(tools).filter(([name]) => (!retiredModelTools.has(name) && ((binding.tools.includes(name)&& (name!=='article_commit'||binding.tools.includes('article_save')&&binding.tools.includes('creative_brief_save'))) || name === "video_prepare" && binding.tools.includes("video_render_submit"))) && objectAllows(name) && (!this.repo.get("hotspot_run", conversation.ownerId) || hotspotAllowed.has(name)) && (!this.repo.get("knowledge_build_batch", conversation.ownerId) || buildAllowed.has(name))).map(([name, tool]) => [name, { ...tool, execute: async (args: Record<string, unknown>, signal: AbortSignal) => {
+      : name === 'image_view' || !/^(media_prepare$|image_submit$|voice_submit$|article_|composition_|channel_|image_|voice_|video_|visual_|scene_|media_|delivery_|project_evidence_|conversation_new$|creative_brief_)/.test(name));
+    const scoped = Object.fromEntries(Object.entries(tools).filter(([name]) => (!retiredModelTools.has(name) && (name === "work_status_report" || ["series_outline_save", "series_plan_patch"].includes(name) && planning || name === 'image_reuse' && binding.tools.includes('image_submit') || (binding.tools.includes(name)&& (name!=='article_commit'||binding.tools.includes('article_save')&&binding.tools.includes('creative_brief_save'))) || name === "video_prepare" && binding.tools.includes("video_render_submit"))) && objectAllows(name) && (!this.repo.get("hotspot_run", conversation.ownerId) || hotspotAllowed.has(name)) && (!this.repo.get("knowledge_build_batch", conversation.ownerId) || buildAllowed.has(name))).map(([name, tool]) => [name, { ...tool, execute: async (args: Record<string, unknown>, signal: AbortSignal) => {
       if (this.repo.isDeleted(conversation.ownerType, conversation.ownerId)) throw new StudioError("OWNER_DELETED", "任务已删除。", 410);
+      if(conversation.ownerType==="project" && !tool.readOnly && !["work_status_report"].includes(name) && this.repo.get("quality_cycle",conversation.ownerId)?.data.status==="stopped") throw new StudioError("QUALITY_CYCLE_STOPPED","第二轮审校未达标，本次生成已停止；保留作品和报告。",409);
       if(this.repo.get('conversation_archive',conversation.id))throw new StudioError('SESSION_ARCHIVED','已归档的会话只能查看。');
       const budget=new StudioExecutionBudget(this.repo).status(conversation);
-      if(!tool.readOnly&&budget&&(budget.status==='settled'||budget.reason||Date.now()>=Date.parse(budget.deadline)))throw new StudioError('EXECUTION_BUDGET_LIMIT',new StudioExecutionBudget(this.repo).stopMessage(conversation));
+      // Reporting the terminal outcome must remain possible after delivery,
+      // a timeout or a quality stop has already closed execution admission.
+      if((!tool.readOnly||name==='image_view')&&name!=='work_status_report'&&budget&&(budget.status==='settled'||budget.reason||Date.now()>=Date.parse(budget.deadline)))throw new StudioError('EXECUTION_BUDGET_LIMIT',new StudioExecutionBudget(this.repo).stopMessage(conversation));
       signal.throwIfAborted();
       const block=this.repo.get('stage_block',`${conversation.id}:${name}`);
       if(!tool.readOnly&&block&&block.data.start===budget?.startedAt&&(block.data.dependencyHash ? block.data.dependencyHash===toolDependencyFingerprint(this.repo,conversation) : block.data.ownerRevision===this.repo.get(conversation.ownerType,conversation.ownerId)?.revision)&&!block.data.recovered)throw new StudioError('STAGE_NO_PROGRESS',String(block.data.reason),409);
@@ -1372,6 +1559,7 @@ ${researchEfficiency}
     const sourceTask = forceSource || Boolean(this.repo.get("source_recognition", conversation.ownerId));
     const hotspotTask = Boolean(this.repo.get("hotspot_run", conversation.ownerId));
     const webTools: Record<string, ToolSpec> = {
+      ...(!conversation.ownerId.startsWith('review:') ? { aihot_query: tool(aihotDescription, aihotQuerySchema.shape, false, async (args, signal) => this.research.question(conversation.ownerId, args.questionId, () => new StudioAIHot(this.repo).query(args, signal, () => this.repo.consume(conversation.ownerId, 'aihot_queries', 12)))) } : {}),
       web_read: tool("读取免费公开完整原文；研究/创作归档原文版本，信源识别仅保存任务参考记录、不入知识库或替代规则试抓。重复读取复用缓存，refresh 检查新变化。", { url: z.string().url(), questionId: key, supplemental: z.boolean().default(false), refresh: z.boolean().default(false) }, false, async (args, signal) => {
         if (sourceTask) return this.research.question(conversation.ownerId, args.questionId, () => this.sourceRecognition.readReference(conversation, args.url, args.refresh, signal));
         this.checkKnowledgeUrl(args.url);
@@ -1389,8 +1577,9 @@ ${researchEfficiency}
         const document = await this.research.read(conversation.ownerId, args.questionId, args.url, args.supplemental, args.refresh, async () => this.archivePublic(await readPublicDocument(args.url, signal), conversation, signal), document => this.checkKnowledgeDocument(document));
         this.checkKnowledgeDocument(document.data);
         this.markCandidateRead(args.url, document.data);
-        this.repo.put("research_read", randomUUID(), { ownerId: conversation.ownerId, conversationId: conversation.id, questionId: args.questionId, requestedUrl: args.url, documentId: document.data.documentId, version: document.data.version, hash: document.data.hash }, 0);
-        return this.documentWindow(document);
+        const window = this.documentWindow(document);
+        recordDocumentReading(this.repo, conversation, document.data, window.data.paragraphs, "web_read");
+        return window;
       }),
       web_search: tool("公开网页搜索只发现线索，摘要不能作为证据。支持免费 DuckDuckGo、DeepSeek 和 Tavily，可限定域名与日期。同问题相同成功查询复用；额度按问题计，触顶后复用已有线索或保存缺口收尾，不反复重试。", { ...searchFilters, questionId: key }, false, async (args, signal) => {
         if (hotspotTask) this.hotspots.assertTopic(conversation.ownerId, args.questionId);
@@ -1441,6 +1630,10 @@ ${researchEfficiency}
       const args={...rawArgs,value:expandEvidence(this.repo,conversation,rawArgs.value)} as typeof rawArgs & {value:Record<string,any>};
       const project = projectOnly(); return this.repo.once(`${conversation.id}:${kind}`, args.idempotencyKey, digest(args), () => {
         if (project.revision !== args.expectedContentRevision) throw new StudioError("VERSION_CONFLICT", "正文或证据已更新，请读取当前作品再保存创作内容。");
+        if (kind === "creative_brief") {
+          const current = this.repo.get(kind, project.id), actual = current?.revision ?? 0;
+          if (args.expectedRevision !== actual) throw new StudioError("VERSION_CONFLICT", `创作卡当前 revision=${actual}，作品正文 revision=${project.revision}。请 project_read 或 workflow_prepare 核对现有创作卡后，用 expectedRevision=${actual}、expectedContentRevision=${project.revision} 保存；不要把已有卡片当作新建0。`, 409, [{path:"expectedRevision",code:"VERSION_CONFLICT",message:"创作卡版本已变化。",actual:String(args.expectedRevision),expected:String(actual)}]);
+        }
         let sectionValue = args.value;
         if(kind === "creative_brief") sectionValue=this.validateCreativeCard(project.id,args.value);
         if(kind === "video_script") {
@@ -1471,14 +1664,20 @@ ${researchEfficiency}
         }
         const old=this.repo.get(kind,conversation.ownerId);
         const value={...sectionValue,contentRevision:project.revision,contentHash:project.data.contentHash,evidenceHash:project.data.evidenceHash,stale:false};
-        if(old&&digest(old.data)===digest(value))return old;
+        const sceneReceipt = (section: typeof old) => {
+          const variant=this.repo.get('scene_variant',`${project.id}:${args.value.orientation}`);
+          return {...section,orientation:args.value.orientation,sectionRevision:variant?.revision,contentRevision:project.revision,nextAction:'再次scene_save使用revision；video_render_submit使用sectionRevision（该方向版本）和expectedRevision=contentRevision。先video_prepare检查缺口，不重生成已就绪素材。'};
+        };
+        if(old&&digest(old.data)===digest(value))return kind==='scene'?sceneReceipt(old):old;
         const section = this.repo.put(kind, conversation.ownerId, value, args.expectedRevision);
         if (kind === "scene") {
           const direction = args.value.orientation, id = `${project.id}:${direction}`, old = this.repo.get("scene_variant", id);
-          this.repo.put("scene_variant", id, { ...value, projectId: project.id, orientation: direction }, old?.revision ?? 0);
+          const directionalValue={ ...value, projectId: project.id, orientation: direction };
+          if(old&&digest(old.data)===digest(directionalValue))return sceneReceipt(section);
+          this.repo.put("scene_variant", id, directionalValue, old?.revision ?? 0);
         }
         this.invalidateSection(project.id, kind);
-        return section;
+        return kind==='scene'?sceneReceipt(section):section;
       });
     });
     return {
@@ -1521,11 +1720,11 @@ ${researchEfficiency}
         if (old.data.status === "read") throw new StudioError("CANDIDATE_ALREADY_READ", "资料已归档，不能改写为未读跳过。", 422);
         return this.repo.put("source_candidate", old.id, { ...old.data, status: "skipped", reason: args.reason, conversationId: conversation.id }, args.expectedRevision);
       })),
-      project_read: tool("读取当前作品与证据摘要。默认省略大块场景代码和搜索日志；确需完整区块时details=true。", { details: z.boolean().default(false) }, true, async args => ({ owner: this.repo.get(conversation.ownerType, conversation.ownerId), conversation, researchBudget: this.research.status(conversation.ownerId), execution: this.researchClock.status(conversation.ownerId),
+      project_read: tool("读取当前作品与证据摘要。系列作品自动返回目标、大纲、本期与历史摘要；seriesQuery 搜索全部历史交付，seriesOffset 翻页，seriesSequence 读某期正文，seriesCharacterOffset 续读。details=true读取完整区块。", { details: z.boolean().default(false), seriesQuery: z.string().max(300).default(""), seriesOffset: z.number().int().nonnegative().default(0), seriesSequence: z.number().int().positive().optional(), seriesCharacterOffset: z.number().int().nonnegative().default(0) }, true, async args => ({ owner: this.repo.get(conversation.ownerType, conversation.ownerId), conversation, seriesPlan: this.series.planningContext(conversation.ownerId), series: conversation.ownerType === "project" ? this.series.projectContext(conversation.ownerId, args.seriesQuery, args.seriesOffset, args.seriesSequence, args.seriesCharacterOffset) : undefined, researchBudget: this.research.status(conversation.ownerId), execution: this.researchClock.status(conversation.ownerId),
         ...(conversation.ownerType === "project" ? { measurements: { summaryCharacters: shortBodyCount(projectOnly().data.summary ?? ""), shortBodyCharacters: shortBodyCount(projectOnly().data.shortBody ?? ""), bodyCharacters: bodyCharacterCount(projectOnly().data.body), titleCharacters: bodyCharacterCount(projectOnly().data.title), counting: "Unicode code points excluding whitespace; title excluded from body" }, evidenceBundle: this.compactEvidence(projectOnly().data,args.details), composition: this.composition(conversation.ownerId).layout, sections: ["creative_brief", "visual_spec", "video_script", "scene"].map(kind => {const value=this.repo.get(kind,conversation.ownerId);return {kind,value:!value||args.details?value:{...value,data:{...value.data,...(value.data.sceneCode?{sceneCode:undefined,sceneCodeHash:digest(String(value.data.sceneCode)),guidance:"video_render_submit省略sceneCode复用代码；确需修改时project_read details=true"}:{})}}};}) } : {}) })),
       composition_read: tool("读取统一作品、排版及当前有效素材ID（availableAssets）；排版失败后先核对素材，不猜测ID。预览渠道不改变作品或会话。", {}, true, async () => ({ ...this.composition(projectOnly().id), availableAssets: this.repo.projectAssets(projectOnly().id, { scope: "current", limit: 50 }) })),
       composition_save: tool("绑定实际生成的当前作品素材与正文位置；局部更新保留未指定字段。richArticle.afterParagraph以空行分段，从1开始。videos每方向必须同时指定成片和封面。", { value: compositionSchema, expectedRevision: revision, expectedContentRevision: revision, idempotencyKey: key }, false, async args => this.saveComposition(projectOnly().id, args.value, args.expectedRevision, args.expectedContentRevision, args.idempotencyKey)),
-      attachment_read: tool("只读当前会话明确上传的 UTF-8 文本附件，返回完整原文或按行分页。图片仅返回访问地址与未看图状态；二进制须使用对应解析能力。不得扫描磁盘。", { type: z.enum(["image", "file"]), attachmentId: z.string().regex(/^[a-f0-9]{64}$/), offset: z.number().int().min(0).default(0) }, true, async args => {
+      attachment_read: tool("只读当前会话明确上传的 UTF-8 文本附件，返回完整原文或按行分页。图片返回访问地址与附件ID，实际查看用 image_view 的 attachmentIds；二进制须使用对应解析能力。不得扫描磁盘。", { type: z.enum(["image", "file"]), attachmentId: z.string().regex(/^[a-f0-9]{64}$/), offset: z.number().int().min(0).default(0) }, true, async args => {
         const value = await this.readAttachment(conversation, args.type, args.attachmentId);
         const url = `${conversation.ownerType === "project" ? `/api/studio/projects/${conversation.ownerId}/conversations` : `/api/studio/research/runs/${conversation.ownerId}/conversation`}/attachments/${args.type}/${args.attachmentId}`;
         if (args.type === "image") return { url, mime: value.mime, visualReview: "not_verified", reason: "文本连接未实际查看像素，不得声称已看图。" };
@@ -1545,7 +1744,11 @@ ${researchEfficiency}
         const document = this.repo.get<DocumentVersion>("document_version", `${args.documentId}:${args.version}`) ?? (hotspotTask ? this.repo.list<DocumentVersion>("hotspot_document", { equals: { ownerId: conversation.ownerId, documentId: args.documentId, version: args.version }, limit: 1 }).items[0] : undefined);
         if (!document) throw new StudioError("NOT_FOUND", "原文版本不存在。", 404);
         if (args.paragraphOffset !== undefined && (args.query || args.paragraphIds)) throw new StudioError("DOCUMENT_SELECTION_CONFLICT", "段落翻页不能同时使用query或paragraphIds。", 422);
-        if (!args.query && !args.paragraphIds) return this.documentWindow(document, args.paragraphOffset);
+        if (!args.query && !args.paragraphIds) {
+          const window = this.documentWindow(document, args.paragraphOffset);
+          recordDocumentReading(this.repo, conversation, document.data, window.data.paragraphs, "document_read");
+          return window;
+        }
         const ids = args.paragraphIds as string[] | undefined;
         if (ids?.some(id => !document.data.paragraphs.some(paragraph => paragraph.id === id))) throw new StudioError("PARAGRAPH_NOT_FOUND", "所选段落不属于该原文版本。", 422);
         const query = (args.query as string | undefined)?.toLocaleLowerCase();
@@ -1559,6 +1762,7 @@ ${researchEfficiency}
         }
         let characters=0;
         const paragraphs = matches.filter((_paragraph,index)=>{if(index>=50||(!ids&&characters>=6000))return false;characters+=_paragraph.text.length;return true;});
+        recordDocumentReading(this.repo, conversation, document.data, paragraphs, "document_read");
         return { ...document, data: { ...document.data, text: paragraphs.map(paragraph=>paragraph.text).join('\n\n'), paragraphs }, selection: { partial: true, totalCharacters: document.data.text.length, totalParagraphs: document.data.paragraphs.length, matchedParagraphs: matches.length, truncated: matches.length > paragraphs.length, matchMode, query, paragraphIds: ids, guidance: !paragraphs.length?'没有命中；换一个原文关键词，不要重复相同查询或将无命中当成无事实。':'只返回原文段落。优先用已有原句形成简报，只有当前论点的必要缺口才继续读取。' } };
       }),
       document_classify: tool("按已读正文保存多视角与分层主题分类，说明依据和经营证据缺口；不由站点默认方向决定。", { documentId: key, version: z.number().int().positive(), lenses: briefSchema.shape.lenses.max(7), topics: z.array(z.string().regex(/^[\p{L}\p{N} _-]+(?:\/[\p{L}\p{N} _-]+){0,3}$/u)).min(1).max(20), rationale: z.string().min(10).max(2000), evidence: z.array(evidenceSchema).min(1).max(12), coverageGaps: z.array(z.string().min(1).max(500)).max(20), expectedRevision: revision, idempotencyKey: key }, false, async args => {
@@ -1615,7 +1819,7 @@ ${researchEfficiency}
           const old = this.repo.get("research_question", id);
           const { id: _id, expectedRevision: _revision, idempotencyKey: _key, ...changes } = args;
           const parsed = researchQuestionValue.safeParse({ ...(!old ? { gaps: [], supports: [], refutes: [], status: "exploring", conclusion: "" } : old.data), ...Object.fromEntries(Object.entries(changes).filter(([, value]) => value !== undefined)) });
-          if (!parsed.success) throw new StudioError("RESEARCH_QUESTION_INCOMPLETE", `首次登记需要完整研究问题，或更新字段格式无效：${parsed.error.issues.map(issue => issue.path.join(".")).join("、")}。用 research_questions 读取当前记录。`, 422);
+          if (!parsed.success) throw new StudioError("RESEARCH_QUESTION_INCOMPLETE", `研究问题未保存：${old ? "合并更新后仍有无效字段" : "首次登记缺少必填字段或字段无效"}。按 issues 修正；已存在的问题用 research_questions 读取后更新，保留原有字段。`, 422, parsed.error.issues.map(issue => ({ path: issue.path.join(".") || "$", code: issue.code, message: issue.message })));
           const value = parsed.data;
           [...value.supports, ...value.refutes].forEach(ref => validateEvidence(this.repo, ref));
           this.repo.question(conversation.ownerId, questionId, this.research.budget(conversation.ownerId).questions);
@@ -1632,8 +1836,18 @@ ${researchEfficiency}
         this.repo.put("research_read", randomUUID(), { ownerId: conversation.ownerId, conversationId: conversation.id, questionId: args.questionId, requestedUrl: args.url, documentId: document.data.documentId, version: document.data.version, hash: document.data.hash }, 0);
         return document;
       }),
-      knowledge_search: tool("按问题查找全部已登记资料，返回版本和原句定位。", { query: z.string().min(1).max(4000), limit: z.number().int().min(1).max(30).default(12) }, true, async (args, signal) => {
-        return this.knowledge.search(args.query, args.limit, signal);
+      knowledge_wiki_read: tool("检索 Wiki 词条与关系以了解术语、主体和知识结构；query 列出匹配词条，entryId 读取详情、关系与原文入口。生成的简介不是独立事实证据；实际引用须 document_read 回查 sources 对应的归档版本和段落，缺口用 web_search/web_read 补研。", { query: z.string().trim().min(1).max(200).optional(), entryId: key.optional(), offset: z.number().int().nonnegative().default(0) }, true, async args => {
+        if (!args.query && !args.entryId) throw new StudioError("INVALID_TOOL_ARGUMENTS", "请提供 query 或 entryId。", 422);
+        const result = args.entryId ? knowledgeEntry(this.repo, args.entryId) : knowledgeEntries(this.repo, args.query!, args.offset ?? 0, 10);
+        const id = digest({ conversationId: conversation.id, query: args.query, entryId: args.entryId, offset: args.offset ?? 0 });
+        if (!this.repo.get("wiki_read_receipt", id)) this.repo.put("wiki_read_receipt", id, { ownerId: conversation.ownerId, conversationId: conversation.id, query: args.query, entryId: args.entryId, offset: args.offset ?? 0 }, 0);
+        return { ...result, guidance: "Wiki 仅作导航与背景，原始来源才是证据；原文 ID 和版本见 sources.id，使用 document_read 精读对应段落。" };
+      }),
+      knowledge_search: tool("按问题查找全部已登记资料，返回原句定位、发布时间、采集时间和版本状态。历史版本不可当作当前事实；比较新旧资料，必要时联网核实，保留冲突与不确定性。", { query: z.string().min(1).max(4000), limit: z.number().int().min(1).max(30).default(12) }, true, async (args, signal) => {
+        const result = await this.knowledge.search(args.query, args.limit, signal);
+        const id = digest({ conversationId: conversation.id, query: args.query, limit: args.limit });
+        if (!this.repo.get("knowledge_search_receipt", id)) this.repo.put("knowledge_search_receipt", id, { ownerId: conversation.ownerId, conversationId: conversation.id, query: args.query, limit: args.limit }, 0);
+        return result;
       }),
       knowledge_sync: tool("提交全部登记全文的后台索引同步，完整同步及召回验证后才能切换；Job 支持检查点，未知远端提交状态不重提。", { idempotencyKey: key }, false, async args => {
         return this.engine.sync(args.idempotencyKey, conversation);
@@ -1657,7 +1871,7 @@ ${researchEfficiency}
         const previousFields = Object.fromEntries(Object.entries(previous?.data ?? {}).filter(([field]) => Object.hasOwn(briefSchema.shape, field)));
         const changes = Object.fromEntries(Object.entries(args.brief).filter(([, value]) => value !== undefined));
         const parsed = briefSchema.safeParse({ ...previousFields, ...changes });
-        if (!parsed.success) throw new StudioError("RESEARCH_BRIEF_INCOMPLETE", `首次保存须提供完整简报，更新后也必须完整有效：${parsed.error.issues.map(issue => issue.path.join(".")).join("、")}`, 422);
+        if (!parsed.success) throw new StudioError("RESEARCH_BRIEF_INCOMPLETE", "简报未保存：首次保存和更新后的简报都必须完整有效。按 issues 修正对应字段。", 422, parsed.error.issues.map(issue => ({ path: `brief${issue.path.length ? "." + issue.path.join(".") : ""}`, code: issue.code, message: issue.message })));
         const brief = parsed.data;
         const allowedRefs=new Set([...brief.supports,...brief.refutes].map(ref=>digest(ref)));
         [...brief.supports, ...brief.refutes,...brief.editorial.horizontal.flatMap(i=>i.evidence),...brief.editorial.vertical.flatMap(i=>i.evidence),...brief.editorial.findings.flatMap(i=>i.evidence)].forEach(ref => validateEvidence(this.repo, ref));
@@ -1669,6 +1883,10 @@ ${researchEfficiency}
         const saved = this.repo.once(`${conversation.id}:brief`, args.idempotencyKey, digest(args), () => this.repo.put("brief", args.id ?? randomUUID(), { ...brief, ownerId: conversation.ownerId, researchRunId: conversation.ownerType === "research" ? conversation.ownerId : undefined, evidenceHash: digest([...brief.supports, ...brief.refutes]), questionVersions, claimVersions, searchRecords: records("research_search"), readingRecords: records("research_read") }, args.expectedRevision));
         return { ...saved, deterministicGate: topicGate(this.repo, saved.data) };
       }),
+      image_diagram_save: tool("本地渲染精确流程、双侧对照或柱状图，不调用生图服务；只用于已选的图文插图或贴图，封面仍用 image_submit。flow.steps 按顺序连接；bar 为非负值，单位一致。证据与正文需对应，示例须 schematic=true。返回素材后 composition_save 绑定位置；渲染不等于独立看图检查。", { value: diagramSchema, expectedRevision: revision, idempotencyKey: key }, false, async (args, signal) => { const project = projectOnly(); const selected = generationScope()?.outputs ?? this.series.projectSnapshot(project.id)?.generation?.outputs; if (selected && !selected.some((kind: string) => ["rich_article", "cards"].includes(kind))) throw new StudioError("GENERATION_SCOPE", "本期未选择插图或贴图，不能生成额外图解。", 422); return saveDiagram(this.repo, this.artifacts, project.id, args.value, args.expectedRevision, args.idempotencyKey, signal); }),
+      series_memory_save: tool("保存本系列实际正文中的连续性记忆；条目 quote 须逐字来自当前正文，正文修改后重新保存。匹配真实交付后才进入历史，不能登记未讲内容。", { value: seriesMemorySchema, expectedRevision: revision, idempotencyKey: key }, false, async args => this.series.saveMemory(projectOnly().id, args.value, args.expectedRevision, args.idempotencyKey)),
+      series_plan_patch: tool("分批持久保存系列规划；按资料 ID、完整章节名合并，不重传已保存内容。首批传 outline/rationale/materials，之后每批最多4期 episodes，前置须使用完整章节名。每批返回最新 revision 与剩余章节，保存期间为 planning 不可审核。全部期次齐备后 finalize=true 提交审核，不自动批准或创作。先 project_read 读最新 seriesPlan.revision。", { ...seriesPlanPatchSchema.shape, expectedRevision: revision, idempotencyKey: key }, false, async args => { if (args.materials) requirePlanningReads(this.repo, conversation.ownerId, args.materials.flatMap(material => material.evidence)); const { expectedRevision, idempotencyKey, ...patch } = args; return this.series.patchPlan(conversation.ownerId, patch, expectedRevision, idempotencyKey); }),
+      series_outline_save: tool("保存或覆盖当前系列的完整大纲与规划依据。支持直接修改待审核大纲，无需先处理旧版审核；已确认大纲可调整未开始章节，保存后一律重新待审核，不会自动批准或开始新一期。保留已完成和正在创作的章节。先 project_read 读取最新 seriesPlan.outline、locked 和 revision，expectedRevision 传该 revision；每次修改使用新的 idempotencyKey，重试同一次保存沿用原键。仅当前系列规划会话可用。learning 可包含真实资料 materials、按完整 chapter 名对应的 episodes 策划及 gaps；先 tool_contract_read 查看结构。新规划请保存这些字段，旧大纲省略时只保留仍匹配章节的策划。", { outline: outlineChaptersSchema, rationale: z.string().trim().min(5).max(12000), learning: seriesLearningSchema.optional(), expectedRevision: revision, idempotencyKey: key }, false, async args => { if (args.learning) requirePlanningReads(this.repo, conversation.ownerId, args.learning.materials.flatMap(material => material.evidence)); return this.series.saveOutline(conversation.ownerId, args.outline, args.rationale, args.expectedRevision, args.idempotencyKey, args.learning); }),
       research_finish: tool("结束当前研究，保存未入池原因或研究总结；没有合格选题也保留完整过程。", { status: z.enum(["completed", "needs_research", "rejected"]), summary: z.string().min(5).max(4000), expectedRevision: revision, idempotencyKey: key }, false, async args => {
         if (conversation.ownerType !== "research") throw new StudioError("FORBIDDEN", "当前不是研究会话。", 403);
         const run = this.repo.get("research", conversation.ownerId); if (!run) throw new StudioError("NOT_FOUND", "研究不存在。", 404);
@@ -1693,16 +1911,19 @@ ${researchEfficiency}
         }
         const input: TopicReviewInput = { briefId: brief.id, briefRevision: brief.revision, writerSessionId: conversation.sessionId, operationId: digest({ conversationId: conversation.id, key: args.idempotencyKey }), ownerId: conversation.ownerId };
         const config = this.settings.describe(await this.settings.bindSession(conversation.sessionId));
-        const reviewInputHash=digest({brief:brief.data,revision:brief.revision,skills:this.personaBinding(conversation).hashes,policy:REVIEW_POLICY,config});
-        const existing=[...this.repo.scan<StudioJob>('job',{ownerId:conversation.ownerId,kind:'research_review',conversationId:conversation.id})].find(job=>(job.data.input as any).reviewInputHash===reviewInputHash&&['queued','running','waiting','succeeded'].includes(job.data.state));
-        if(existing)return{...this.jobSummary(existing),reused:true};
+        const reviewInputHash=digest({brief:brief.data,revision:brief.revision,skills:this.personaBinding(conversation).hashes,policy:REVIEW_POLICY,config,round:this.repo.get('user_work_round',conversation.ownerId)?.data.intentId});
+        const reviews=[...this.repo.scan<StudioJob>('job',{ownerId:conversation.ownerId,kind:'research_review',conversationId:conversation.id})];
+        const existing=reviews.find(job=>(job.data.input as any).reviewInputHash===reviewInputHash);
+        if(existing)return{...this.jobSummary(existing),reused:true,...(['failed','cancelled','interrupted'].includes(existing.data.state)?{blocked:true,nextAction:'相同输入已有失败审校，保留错误及成果；不要换key或原样重审。先处理具体故障或实质修订，再继续。'}:{})};
+        const active=reviews.find(job=>(job.data.input as TopicReviewInput).briefId===brief.id&&['queued','running','waiting'].includes(job.data.state));
+        if(active)return{...this.jobSummary(active),reused:true,blocked:true,nextAction:'该简报审校仍在进行，等待结果后再处理新版本，不并行重复审校。'};
         Object.assign(input,{reviewInputHash});
         return this.repo.once(`${conversation.id}:topic-review`, args.idempotencyKey, digest(input), () => {
           // The budget survives brief revisions and new idempotency keys.
           // It bounds attempted candidates as well as repeated failed reviews.
-          this.repo.consume(conversation.ownerId, "topicReviews", this.research.budget(conversation.ownerId).questions * 5);
-          this.repo.consume(conversation.ownerId, `topicReviews:${brief.id}`, 5);
-          this.repo.consume(conversation.ownerId, `topicReviews:${brief.id}:${brief.revision}`, 3);
+          this.repo.consume(conversation.ownerId, "topicReviews", this.research.budget(conversation.ownerId).questions * 3);
+          this.repo.consume(conversation.ownerId, `topicReviews:${brief.id}`, 3);
+          this.repo.consume(conversation.ownerId, `topicReviews:${brief.id}:${brief.revision}`, 2);
           return this.jobs.enqueue({ kind: "research_review", ownerType: "research", ownerId: conversation.ownerId, conversationId: conversation.id, input, config });
         });
       }),
@@ -1759,17 +1980,25 @@ ${researchEfficiency}
           return {...saved,measurements:{bodyCharacters:count,counting:'Unicode code points excluding whitespace; title excluded from body',...(length?{requiredRange:{min:length.min,max:length.max},lengthFits:count<=length.max&&(!length.min||count>=length.min)}:{})},paragraphIndex:body.split(/\n\s*\n/).map((text,i)=>({index:i+1,characters:bodyCharacterCount(text),opening:text.slice(0,60)}))};
         });
       }),
-      image_generate_submit: tool("执行GPT Image提示词，返回Job。format用于贴图/插图/横竖封面的准确登记，按实际像素记录尺寸；生成不等于审校通过。", { prompt: z.string().min(10).max(32000), role: z.enum(["cover", "illustration"]), format: z.enum(["cards", "rich_article", "cover_portrait", "cover_landscape", "cover_toutiao", "cover_toutiao_list"]).optional(), size: z.enum(["1024x1024", "1536x1024", "1024x1536"]), expectedRevision: revision, idempotencyKey: key }, false, async args => {
+      image_generate_submit: tool("执行GPT Image提示词，返回Job。format用于贴图/插图/横竖封面的准确登记，按实际像素记录尺寸；生成不等于审校通过。", { prompt: z.string().min(10).max(32000), role: z.enum(["cover", "illustration"]), format: z.enum(["cards", "rich_article", "cover_portrait", "cover_landscape", "cover_toutiao", "cover_toutiao_list"]).optional(), ...imageReferenceShape, size: z.enum(["1024x1024", "1536x1024", "1024x1536"]), expectedRevision: revision, idempotencyKey: key }, false, async args => {
+        const selected = generationScope();
+        if (selected) {
+          const allowed = args.format && (selected.outputs.includes(args.format) || args.format === 'cover_landscape' && selected.outputs.includes('rich_article') || args.format === 'cover_portrait' && selected.outputs.includes('video_portrait') || args.format === 'cover_landscape' && selected.outputs.includes('video_landscape'));
+          if (!allowed) throw new StudioError('GENERATION_SCOPE_MISMATCH', '该图片不在本轮所选生成范围内；请核对所选内容，未提交图片任务。', 422);
+        }
         if (args.format?.startsWith("cover_") && (args.role !== "cover" || args.size !== (args.format === "cover_portrait" ? "1024x1536" : "1536x1024"))) throw new StudioError("IMAGE_FORMAT", "封面的用途、角色与横竖尺寸必须一致。", 422);
         const project = projectOnly(); const card=this.requireEditorial(project.id); if(args.role==="cover"&&!card.surfacePromises.some(p=>p.surface==="cover"))throw new StudioError("TITLE_PROMISE_MISMATCH","封面生成前须在创作卡核对cover承诺。",422); if (project.revision !== args.expectedRevision) throw new StudioError("VERSION_CONFLICT", "作品已更新，请重新制定配图。");
+        const references = await resolveImageInputs(this.repo, this.artifacts, conversation, args);
+        const referenceSources = references.map(image => image.source);
         const snapshot = await this.settings.bindSession(conversation.sessionId); if (!snapshot.image.apiKey) throw new StudioError("IMAGE_NOT_CONFIGURED", "尚未配置图片服务。", 503);
         const visual = this.repo.get("visual_spec", project.id);
         if (visual?.data.stale) throw new StudioError("VISUAL_SPEC_STALE", `正文修改使视觉规格失效，图片尚未提交或收费。先用 project_read 读取当前正文及 visual_spec，再调用 visual_spec_save（expectedRevision=${visual.revision}，expectedContentRevision=${project.revision}）核对并更新规格，然后继续本批图片；不要重复提交旧规格。`, 422);
         const previous=[...this.repo.scan<StudioJob>('job',{ownerId:project.id,kind:'image_generate'})].sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).find(job=>{
-          const input=job.data.input as {prompt:string;role:string;size:string;format?:string;contentRevision:number;visualRevision?:number},provider=(job.data.config as {providers?:{image?:{url:string;model:string}}})?.providers?.image;
+          const input=job.data.input as {prompt:string;role:string;size:string;format?:string;contentRevision:number;visualRevision?:number;referenceImageId?:string;referenceSources?:unknown[];preserveLayout?:boolean},provider=(job.data.config as {providers?:{image?:{url:string;model:string}}})?.providers?.image;
           const priorAsset=job.data.state==='succeeded'?this.repo.get('asset',String((job.data.result as {assetId?:string})?.assetId??''))?.data:undefined;
-          if (['cover_landscape','cover_toutiao'].includes(String(args.format)) && priorAsset && Number(priorAsset.width)/Number(priorAsset.height) < 2.25) return false;
-          return input.prompt===args.prompt&&input.role===args.role&&input.size===args.size&&input.format===args.format&&input.contentRevision===project.revision&&input.visualRevision===visual?.revision&&provider?.url===snapshot.image.url&&provider.model===snapshot.image.model&&['queued','running','waiting','succeeded','failed','interrupted'].includes(job.data.state);
+          if (priorAsset && args.format === 'cover_landscape' && Math.abs(Number(priorAsset.width)/Number(priorAsset.height) - 2.35) > 0.03) return false;
+          if (priorAsset && args.format === 'cover_toutiao' && Math.abs(Number(priorAsset.width)/Number(priorAsset.height) - 839/654) > 0.03) return false;
+          return digest(input.referenceSources ?? (input.referenceImageId ? [{type:"attachment",id:input.referenceImageId,sha256:input.referenceImageId}] : []))===digest(referenceSources)&&Boolean(input.preserveLayout)===Boolean(args.preserveLayout)&&input.prompt===args.prompt&&input.role===args.role&&input.size===args.size&&input.format===args.format&&input.contentRevision===project.revision&&input.visualRevision===visual?.revision&&provider?.url===snapshot.image.url&&provider.model===snapshot.image.model&&['queued','running','waiting','succeeded','failed','interrupted'].includes(job.data.state);
         });
         if(previous){
           if(previous.data.state==='succeeded'){
@@ -1781,12 +2010,23 @@ ${researchEfficiency}
           }
           if(previous.data.submission&&previous.data.submission!=='not_submitted')throw new StudioError('IMAGE_EXISTING_ATTEMPT',`相同图片任务 ${previous.id} 已提交，请job_read/job_retry恢复，不能换key重复付费。`,409);
         }
-        return this.jobs.submit({ kind: "image_generate", ownerType: "project", ownerId: project.id, conversationId: conversation.id, input: { projectId: project.id, sessionId: conversation.sessionId, contentRevision: project.revision, visualRevision: visual?.revision, prompt: args.prompt, role: args.role, size: args.size, ...(args.format ? { format: args.format } : {}), ...(args.format?.startsWith("cover_") ? { previousCoverId: this.repo.get<SavedComposition>("composition", project.id)?.data.value[({cover_portrait:"coverPortrait",cover_landscape:"coverLandscape",cover_toutiao:"coverToutiao",cover_toutiao_list:"coverToutiaoList"} as const)[args.format as "cover_portrait" | "cover_landscape" | "cover_toutiao" | "cover_toutiao_list"]] ?? null } : {}) }, config: this.settings.describe(snapshot) }, args.idempotencyKey);
+        return this.jobs.submit({ kind: "image_generate", ownerType: "project", ownerId: project.id, conversationId: conversation.id, input: { projectId: project.id, sessionId: conversation.sessionId, contentRevision: project.revision, visualRevision: visual?.revision, prompt: args.prompt, role: args.role, size: args.size, referenceSources, ...(args.referenceImageId ? { referenceImageId: args.referenceImageId } : {}), ...(args.referenceImageIds ? { referenceImageIds: args.referenceImageIds } : {}), ...(args.referenceAssetIds ? { referenceAssetIds: args.referenceAssetIds } : {}), ...(args.preserveLayout ? { preserveLayout: true } : {}), ...(args.format ? { format: args.format } : {}), ...(args.format?.startsWith("cover_") ? { previousCoverId: this.repo.get<SavedComposition>("composition", project.id)?.data.value[({cover_portrait:"coverPortrait",cover_landscape:"coverLandscape",cover_toutiao:"coverToutiao",cover_toutiao_list:"coverToutiaoList"} as const)[args.format as "cover_portrait" | "cover_landscape" | "cover_toutiao" | "cover_toutiao_list"]] ?? null } : {}) }, config: this.settings.describe(snapshot) }, args.idempotencyKey);
       }),
-      asset_list: tool("列出本作品当前有效素材的准确ID、类型、尺寸、内容版本及原始口播顺序。排版绑定失败时先查本工具，禁止猜测ID；支持分页。", { view: z.enum(["images", "video", "files"]).optional(), offset: z.number().int().nonnegative().default(0) }, true, async args => this.repo.projectAssets(projectOnly().id, { scope: "current", view: args.view, offset: args.offset, limit: 50 })),
-      asset_read: tool("检查当前项目已登记素材的字节完整性，返回访问链接；文件存在不代表已实际看图或听音。", { assetId: key }, true, async args => {
+      asset_list: tool("列出本作品素材的准确ID、类型、尺寸、内容版本及原始口播顺序。默认当前有效素材；scope=history查看失效旧素材，核对后可image_reuse。禁止猜测ID；支持分页。", { view: z.enum(["images", "video", "files"]).optional(), scope:z.enum(['current','history']).default('current'), offset: z.number().int().nonnegative().default(0) }, true, async args => this.repo.projectAssets(projectOnly().id, { scope: args.scope, view: args.view, offset: args.offset, limit: 50 })),
+      asset_read: tool("检查当前项目已登记素材的字节完整性，返回访问链接；实际查看封面、贴图、插图用 image_view。文件存在不代表已实际看图或听音。", { assetId: key }, true, async args => {
         const project = projectOnly(), asset = this.repo.get("asset", args.assetId); if (!asset || asset.data.ownerType !== "project" || asset.data.ownerId !== project.id) throw new StudioError("FORBIDDEN", "素材不属于当前项目。", 403);
         const inspected = await this.artifacts.inspect(asset.id); return { ...inspected, url: `/api/studio/assets/${asset.id}`, visualReview: "not_verified", audioReview: "not_verified" };
+      }),
+      image_view: tool("实际查看本作品封面、插图、贴图或当前聊天上传图并回答问题。与媒体审校开关无关，不签发审校通过；图片ID来自composition_read/asset_list或上传附件，支持历史图片。", { assetIds: z.array(key).max(4).default([]), attachmentIds: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(4).default([]), question: z.string().trim().min(1).max(4000) }, true, async (args, signal) => {
+        const config = await this.settings.bindSession(conversation.sessionId);
+        const selected = imageViewConnection(config);
+        return viewImages(this.repo, this.artifacts, conversation, args, signal, {
+          connection: selected, runtime: () => this.getRuntime(), bind: async (child, images) => {
+            this.bindReviewPersona(child, conversation.sessionId);
+            await this.settings.freezeSession(child.sessionId, { ...config, inspection: selected });
+            this.inspectionImages.set(child.sessionId, images);
+          }, clear: child => { this.inspectionImages.delete(child.sessionId); },
+        });
       }),
       media_inspect: tool("让独立 Harness 通过已配置的视觉模型实际检查当前图片或提取帧。报告精确绑定素材 hash；采样帧不能签发完整视频或听音通过。", { assetIds: z.array(key).min(1).max(12), expectedRevision: revision, idempotencyKey: key }, false, async args => {
         const project = projectOnly(); if (project.revision !== args.expectedRevision) throw new StudioError("VERSION_CONFLICT", "作品已更新。");
@@ -1794,15 +2034,17 @@ ${researchEfficiency}
         const assets = args.assetIds.map(id => { const asset = this.repo.get<StudioAsset>("asset", id); if (!asset || asset.data.ownerId !== project.id || asset.data.ownerType !== "project" || asset.data.stale || asset.data.sourceRevision !== project.revision) throw new StudioError("INSPECTION_ASSET", "素材不属于当前作品版本。", 422); return asset; });
         if (assets.some(asset => !(asset.data.format?.startsWith("video_") || /^frame/.test(asset.data.role) ? policy.video : policy.images))) return { state: "skipped", reason: "媒体审校已关闭，不调用模型，不影响初版保存。", policy };
         this.requireEditorial(project.id);
-        const receipts = assets.map(asset => this.repo.get<{ jobId: string }>("media_review_once", `${project.id}:${asset.data.sha256}`));
-        if (receipts.some(Boolean)) return { state: "already_reviewed", jobIds: [...new Set(receipts.flatMap(receipt => receipt ? [receipt.data.jobId] : []))], reason: "同一素材版本最多审校一次，请读取原任务；未检查素材可另组一批。" };
+        const round=this.repo.get('user_work_round',project.id)?.data.intentId;
+        const receiptId=(hash:string)=>`${project.id}:${hash}${round?`:${round}`:''}`;
+        const receipts = assets.map(asset => this.repo.get<{ jobId: string }>("media_review_once", receiptId(asset.data.sha256)));
+        if (receipts.some(Boolean)) return { state: "already_reviewed", jobIds: [...new Set(receipts.flatMap(receipt => receipt ? [receipt.data.jobId] : []))], reason: "同一用户工作轮次中，同一素材最多审校一次；新用户消息会开启新轮次。请读取原任务，未检查素材可另组一批。" };
         const config = await this.settings.bindSession(conversation.sessionId);
         if (!config.inspection.apiKey || !config.inspection.model) throw new StudioError("INSPECTION_NOT_CONFIGURED", "尚未配置视觉检查模型及密钥，不能宣称已看图。", 503);
         return this.repo.transaction(() => {
-          const existing = assets.map(asset => this.repo.get<{ jobId: string }>("media_review_once", `${project.id}:${asset.data.sha256}`)).find(Boolean);
+          const existing = assets.map(asset => this.repo.get<{ jobId: string }>("media_review_once", receiptId(asset.data.sha256))).find(Boolean);
           if (existing) return { state: "already_reviewed", jobIds: [existing.data.jobId] };
           const job = this.jobs.submit({ kind: "media_inspection", ownerType: "project", ownerId: project.id, conversationId: conversation.id, input: { projectId: project.id, contentRevision: project.revision, writerSessionId: conversation.sessionId, assetIds: args.assetIds, operationId: digest({ conversationId: conversation.id, key: args.idempotencyKey }) }, config: { ...this.settings.describe(config), reviewPolicy: policy } }, args.idempotencyKey);
-          for (const asset of assets) this.repo.put("media_review_once", `${project.id}:${asset.data.sha256}`, { jobId: job.id, assetId: asset.id }, 0);
+          for (const asset of assets) this.repo.put("media_review_once", receiptId(asset.data.sha256), { jobId: job.id, assetId: asset.id }, 0);
           return job;
         });
       }),
@@ -1840,9 +2082,14 @@ ${researchEfficiency}
       video_render_submit: tool("渲染已保存的结构化分镜或Python ManimGL代码；推荐只传spec.orientation，宿主自动绑定当前分镜、语音、时间戳及封面。sectionRevision为video_prepare返回的方向场景版本。", { spec: videoExecutionSchema.omit({renderer:true,storyboard:true}).extend({sceneCode:z.string().min(100).max(120000).optional(),scenes:videoExecutionSchema.shape.scenes.optional(),coverAssetId:key.optional()}), expectedRevision: revision, sectionRevision: revision, idempotencyKey: key }, false, async args => {
         assertVideoScope(args.spec.orientation);
         const project=projectOnly(),variantId=`${project.id}:${args.spec.orientation}`,variant=this.repo.get('scene_variant',variantId);
-        if(project.revision!==args.expectedRevision||!variant||variant.revision!==args.sectionRevision||variant.data.stale)throw new StudioError('VERSION_CONFLICT','正文或该方向场景已经更新，请读取video_prepare。',409);
+        if(!variant)throw new StudioError('SCENE_NOT_SAVED','该方向尚未保存画面分镜。先用scene_save保存value对象（renderer=storyboard、orientation、storyboard），再video_prepare；口播脚本不能代替画面分镜，不要反复修改版本号重试渲染。',422);
+        if(project.revision!==args.expectedRevision||variant.revision!==args.sectionRevision||variant.data.stale)throw new StudioError('VERSION_CONFLICT',`正文或该方向场景已经更新，请读取video_prepare。当前作品版本=${project.revision}，${args.spec.orientation}方向sectionRevision=${variant.revision}；不能使用全局scene.revision。`,409);
         if(args.spec.sceneCode!==undefined&&args.spec.sceneCode!==variant.data.sceneCode)throw new StudioError('SCENE_NOT_SAVED','请省略sceneCode复用已保存代码；修改代码先scene_save。',422);
         const prepared=await this.prepareVideo(project.id,args.spec.orientation);
+        // Preparation awaits file/health checks. Reject edits made during that
+        // wait before submitting a job with a mixed set of versions and assets.
+        const currentVariant=this.repo.get('scene_variant',variantId);
+        if(this.repo.get('project',project.id)?.revision!==project.revision||currentVariant?.revision!==variant.revision||currentVariant?.data.stale||this.repo.get('video_script',project.id)?.revision!==prepared.scriptRevision||(this.repo.get('composition',project.id)?.revision??0)!==prepared.compositionRevision)throw new StudioError('VERSION_CONFLICT','准备视频期间内容、分镜或素材绑定发生变化，请重新video_prepare。',409);
         if(prepared.gaps.length)throw new StudioError('VIDEO_NOT_READY',prepared.gaps.join('；'),422);
         for(const [id,role] of [[args.spec.coverAssetId??prepared.coverAssetId,'cover'],...(args.spec.scenes??prepared.scenes).flatMap(scene=>[[scene.audioAssetId,'narration'],[scene.timestampAssetId,'word_timestamps']])]) {
           const asset=id?this.repo.get<StudioAsset>('asset',id):undefined;
@@ -1862,25 +2109,29 @@ ${researchEfficiency}
         return videoInspection(this.repo, this.artifacts, project.id, conversation.sessionId, (job.data.input as VideoInput).operationId);
       }),
       quality_review_submit: tool("提交独立 Harness 文本审校，真实加载完整双技能；修复由原会话执行。", { expectedRevision: revision, idempotencyKey: key }, false, async args => {
-        const project = projectOnly(); this.requireEditorial(project.id); if (project.revision !== args.expectedRevision) throw new StudioError("VERSION_CONFLICT", "作品已经更新。");
+        const project = projectOnly(), card = this.requireEditorial(project.id); if (project.revision !== args.expectedRevision) throw new StudioError("VERSION_CONFLICT", "作品已经更新。");
+        if (generationScope()?.outputs.some(output => output.startsWith("cover_") || output.startsWith("video_") || output === "rich_article") && !card.surfacePromises.some(promise => promise.surface === "cover")) throw new StudioError("TITLE_PROMISE_MISMATCH", "本轮选择了封面或含封面的图文/视频，请先在创作卡核对封面承诺，再提交文本审校；审校后新增或改动创作卡会使报告过期。无需先生成图片。", 422);
         const initialEdition = await this.saveDraft(project.id, project.revision, `before-review:${project.revision}`);
         const requirements = (this.repo.db.prepare("SELECT id,data FROM studio_records WHERE kind='intent' AND json_extract(data,'$.conversation.sessionId')=? AND coalesce(json_extract(data,'$.source'),'user')='user' ORDER BY created_at,id").all(conversation.sessionId) as { id: string; data: string }[]).map(row => ({ intentId: row.id, text: (JSON.parse(row.data) as Intent).text }));
         const length = explicitLengthRequirement(requirements), count = bodyCharacterCount(project.data.body);
         if (length && (count > length.max || length.min && count < length.min)) throw new StudioError("CONTENT_LENGTH_MISMATCH", `正文实际 ${count} 字（不含空白和标题），要求 ${length.min ? `${length.min}–` : "不超过"}${length.max} 字。请先删减或重组并 article_save 保存新版本，再提交独立审校；未启动模型审校、未占用修复轮次。不要用估算字数替代实际计数。`, 422);
         const editorialCardHash=digest(this.repo.get("creative_brief",project.id)!.data);
-        const reviewInputHash=digest({project:project.data,editorialCardHash,requirements,voice:this.repo.get('editorial_voice','author')?.data,policy:REVIEW_POLICY,skills:this.personaBinding(conversation).hashes,config:this.settings.describe(await this.settings.bindSession(conversation.sessionId)).hash});
-        const existing=[...this.repo.scan<StudioJob>('job',{ownerId:project.id,kind:'quality_review',conversationId:conversation.id})].find(job=>(job.data.input as {reviewInputHash?:string}).reviewInputHash===reviewInputHash&&['queued','running','waiting','succeeded'].includes(job.data.state));
-        if(existing)return {...this.jobSummary(existing),reused:true};
-        const cycle = this.repo.get("quality_cycle", project.id);
-        if (cycle?.data.status === "stopped") return { state: "stopped", reason: cycle.data.reason, initialEditionId: (initialEdition as { id: string }).id, initialEditionAvailable: true, nextAction: "停止反复审校，完成所选素材，调用delivery_save不传reportId保存初版；旧问题保留，不宣称通过。" };
+        const reviewInputHash=digest({project:project.data,series:this.series.projectReviewContext(project.id),editorialCardHash,requirements,voice:this.repo.get('editorial_voice','author')?.data,policy:REVIEW_POLICY,skills:this.personaBinding(conversation).hashes,config:this.settings.describe(await this.settings.bindSession(conversation.sessionId)).hash,round:this.repo.get('user_work_round',project.id)?.data.intentId});
+        const reviews=[...this.repo.scan<StudioJob>('job',{ownerId:project.id,kind:'quality_review',conversationId:conversation.id})];
+        const existing=reviews.find(job=>(job.data.input as {reviewInputHash?:string}).reviewInputHash===reviewInputHash);
+        if(existing)return {...this.jobSummary(existing),reused:true,...(['failed','cancelled','interrupted'].includes(existing.data.state)?{blocked:true,nextAction:'相同输入已有失败审校。先读取原始错误和检查点；故障不是内容不合格，不为换输入而改正文。保留成果与原因，新的用户消息开启新轮次；未解决的实际内容问题按反馈修正。'}:{})};
+        const active=reviews.find(job=>['queued','running','waiting'].includes(job.data.state));
+        if(active)return{...this.jobSummary(active),reused:true,blocked:true,nextAction:'该作品已有审校运行，等待结束后再处理新版本，不同时启动第二个审校。'};
+        const cycle = this.quality.reconcileFailures(project.id);
+        if (cycle?.data.status === "stopped") return { state: "stopped", reason: cycle.data.reason, initialEditionId: (initialEdition as { id: string }).id, initialEditionAvailable: true, nextAction: "停止本次生成及审校，保留已有成果与问题，不宣称通过。" };
         return this.repo.once(`${conversation.id}:review-submit`, args.idempotencyKey, digest({revision:args.expectedRevision,reviewInputHash}), () => {
           const generation = this.quality.begin(project.id, project.revision,reviewInputHash);
           // Job submission is committed in the same transaction as its budget.
-          return this.jobs.enqueue({ kind: "quality_review", ownerType: "project", ownerId: project.id, conversationId: conversation.id, input: { projectId: project.id, revision: project.revision, writerSessionId: conversation.sessionId, generation, editorialCardHash,reviewInputHash }, config: { standard: EDITORIAL_VERSION, maxRepairs: 4 } });
+          return this.jobs.enqueue({ kind: "quality_review", ownerType: "project", ownerId: project.id, conversationId: conversation.id, input: { projectId: project.id, revision: project.revision, writerSessionId: conversation.sessionId, generation, editorialCardHash,reviewInputHash }, config: { standard: EDITORIAL_VERSION, maxReviews: 2 } });
         });
       }),
-      quality_report_read: tool("读取当前项目独立审校任务结果，不能把受理当通过。", { jobId: key }, true, async args => { const job = this.assertJob(conversation, args.jobId); return job.data.result ?? { state: job.data.state, error: job.data.error, errorCode: job.data.errorCode }; }),
-      quality_review_retry: tool("对已明确失败的审校格式/定位故障有限重试；沿用冻结内容和原修复额度。最多两次，不自动重提状态不明的收费操作。", { jobId: key, idempotencyKey: key }, false, async args => {
+      quality_report_read: tool("读取独立审校完整反馈：未通过原因、评分理由、修改重点和验收条件；中断时返回已保存报告与检查点，不能把受理当通过。", { jobId: key }, true, async args => { const job = this.assertJob(conversation, args.jobId); return job.data.kind==='quality_review'?this.reviewJobResult(job):job.data.result ?? { state: job.data.state, error: job.data.error, errorCode: job.data.errorCode }; }),
+      quality_review_retry: tool("对已明确失败的审校格式/定位故障最多补试一次；沿用冻结内容和原修复额度。不自动重提状态不明的收费操作。", { jobId: key, idempotencyKey: key }, false, async args => {
         const project = projectOnly(), old = this.assertJob(conversation, args.jobId), input = old.data.input as { projectId: string; revision: number; writerSessionId: string; generation: string;editorialCardHash?:string;reviewInputHash?:string };
         if (old.data.kind !== "quality_review" || old.data.state !== "failed" || !["REVIEW_RESPONSE_INVALID", "REVIEW_LOCATION_INVALID", "SKILL_NOT_LOADED", "INVALID_EVIDENCE"].includes(old.data.errorCode ?? "") || input.revision !== project.revision || old.data.submission === "unknown") throw new StudioError("REVIEW_RETRY_UNSAFE", "该审校不是已确认的格式故障或版本已改变，不能重试。", 422);
         return this.repo.once(`${conversation.id}:review-retry`, args.idempotencyKey, digest(old.id), () => {
@@ -1889,7 +2140,7 @@ ${researchEfficiency}
           return this.jobs.enqueue({ kind: "quality_review", ownerType: "project", ownerId: project.id, conversationId: conversation.id, input, config: old.data.config });
         });
       }),
-      delivery_save: tool("保存本地可用版本。不传reportId先保存初版，审校未通过也可保存且明确标记；传reportId保存文本已通过的版本。媒体审校由设置控制，默认关闭，不虚构检查。", { reportId: key.optional(), imageAssetIds: z.array(key).max(30).default([]), expectedRevision: revision, idempotencyKey: key }, false, async args => {
+      delivery_save: tool("保存本地可用版本。expectedRevision 必须使用 project_read 或 workflow_prepare 返回的作品正文版本，不是 composition_read 的排版版本；素材从当前排版自动读取。不传reportId先保存初版，审校未通过也可保存且明确标记；传reportId保存文本已通过的版本。媒体审校由设置控制，默认关闭，不虚构检查。", { reportId: key.optional(), imageAssetIds: z.array(key).max(30).default([]), expectedRevision: revision, idempotencyKey: key }, false, async args => {
         const policy = reviewPolicy(this.repo);
         if (!args.reportId) return this.saveDraft(conversation.ownerId, args.expectedRevision, args.idempotencyKey);
         const completed = this.repo.operation(`${conversation.id}:delivery`, args.idempotencyKey, digest(args)); if (completed) return completed;
@@ -1954,7 +2205,7 @@ ${researchEfficiency}
       editorial_voice_save: tool("仅依据用户明确提供或确认的信息更新作者表达；不能从平台表现自动冒充作者偏好。",{value:voiceProfileSchema,expectedRevision:revision},false,async args=>this.saveEditorialVoice(args.value,args.expectedRevision)),
       editorial_feedback_read: tool("读取真实发布反馈，缺失数据不能视为零，不据相关性推定因果。",{},true,async()=>this.editorialFeedback(projectOnly().id)),
       editorial_feedback_save: tool("记录用户提供的真实平台数据、匿名读者原话与下一轮假设；禁止编造或推算缺失指标。",{value:feedbackSchema,idempotencyKey:key},false,async args=>this.saveEditorialFeedback(projectOnly().id,args.value,args.idempotencyKey)),
-      creative_brief_save: saveSection("creative_brief", "保存小墨创作卡及普通人视角。"),
+      creative_brief_save: saveSection("creative_brief", "保存小墨创作卡及读者视角。surfacePromises.quote 核对对应形态的已保存完整字段；fulfillmentQuote 无论形态都须逐字来自 project_read.body 长正文。失败按 issues.path 精确修正创作卡，不为引文差异改写正确正文。"),
       visual_spec_save: saveSection("visual_spec", "保存视觉解释职责、风格与事实边界。"),
       video_script_save: saveSection("video_script", "保存口播和分镜，脚本变化使旧媒体审校失效。"),
       scene_save: saveSection("scene", "优先保存renderer=storyboard的结构化画面分镜（无需sceneCode），与已保存口播顺序一致；复杂连续动画才保存renderer=manimgl和sceneCode。"+videoDirectionInstructions),

@@ -1,11 +1,18 @@
 import { test, expect } from "bun:test";
 import { createServer } from "node:http";
-import { StudioChatAdapter } from "../lib/studio/chat-adapter";
+import { StudioChatAdapter, compatibleUsage } from "../lib/studio/chat-adapter";
 import type { GenerateOptions, StreamChunk } from "@deepseek-ai/dsh-llm";
 import { resolveRetryPolicy } from "@deepseek-ai/dsh-llm";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+test("compatible cache usage is translated into non-overlapping DSH buckets", () => {
+  expect(compatibleUsage({prompt_tokens:100,completion_tokens:10,prompt_tokens_details:{cached_tokens:80}})).toEqual({inputTokens:20,outputTokens:10,cacheReadTokens:80,totalTokens:110});
+  expect(compatibleUsage({prompt_tokens:100,completion_tokens:10,prompt_cache_hit_tokens:75,prompt_cache_miss_tokens:25})).toEqual({inputTokens:25,outputTokens:10,cacheReadTokens:75,totalTokens:110});
+  expect(compatibleUsage({prompt_tokens:100,completion_tokens:10})).toEqual({inputTokens:100,outputTokens:10,totalTokens:110});
+  expect(compatibleUsage({prompt_tokens:100,completion_tokens:10,prompt_tokens_details:{cached_tokens:101}})).toEqual({inputTokens:100,outputTokens:10,totalTokens:110});
+  expect(compatibleUsage({prompt_tokens:100})).toBeUndefined();
+});
 import { StudioRepository } from "../lib/studio/repository";
 import { StudioRuntime } from "../lib/studio/runtime";
 
@@ -40,7 +47,7 @@ test("compatible SSE ends on DONE while gateway socket remains open and preserve
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.write('data: {"choices":[{"delta":{"content":"已完成"}}]}\n\n');
     res.write('data: {"choices":[{"finish_reason":"stop","delta":{}}]}\n\n');
-    res.write('data: {"usage":{"prompt_tokens":12,"completion_tokens":3},"choices":[]}\n\n');
+    res.write('data: {"usage":{"prompt_tokens":12,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":9}},"choices":[]}\n\n');
     // Deliberately do not res.end(): transport EOF is not protocol completion.
     res.write('data: [DONE]\n\n'); res.on("close", () => { closed = true; });
   });
@@ -51,7 +58,7 @@ test("compatible SSE ends on DONE while gateway socket remains open and preserve
     const chunks: StreamChunk[] = [];
     for await (const chunk of adapter.stream({ model: "fixture", messages: [], signal: controller.signal } as unknown as GenerateOptions)) chunks.push(chunk);
     expect(controller.signal.aborted).toBe(false);
-    expect(chunks.some(chunk => chunk.type === "usage" && chunk.usage.inputTokens === 12)).toBe(true);
+    expect(chunks.some(chunk => chunk.type === "usage" && chunk.usage.inputTokens === 3 && chunk.usage.cacheReadTokens === 9 && chunk.usage.totalTokens === 15)).toBe(true);
     expect(chunks.at(-1)?.type).toBe("finish");
     expect(chunks.some(chunk => chunk.type === "block-end" && chunk.block.type === "text" && chunk.block.text === "已完成")).toBe(true);
     await new Promise(resolve => setTimeout(resolve, 30)); expect(closed).toBe(true);
@@ -111,20 +118,63 @@ test("adapter classifies HTTP failures, redacts provider bodies and preserves ex
   } finally { globalThis.fetch = original; }
 });
 
-test("native retries exhaust a finite budget, never retry authentication, and cancellation stops backoff", async () => {
+test("provider content rejection is explicit and never exposes provider prose", async () => {
+  const original = globalThis.fetch;
+  const adapter = new StudioChatAdapter(() => ({ baseURL: 'https://open.bigmodel.cn/api/coding/paas/v4', apiKey: 'fixture-private-key', model: 'glm-5.3-flash' }));
+  const collect = async () => { for await (const _chunk of adapter.stream({ model: 'glm-5.3-flash', messages: [] } as unknown as GenerateOptions)) {} };
+  try {
+    for (const response of [
+      () => Response.json({ error: { code: '1301', message: 'fixture-private-key private article text' } }, { status: 400 }),
+      () => new Response('data: {"error":{"code":"1301","message":"private article text"}}\n\n'),
+      () => new Response('data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"content_filter"}]}\n\n'),
+    ]) {
+      globalThis.fetch = (async () => response()) as unknown as typeof fetch;
+      try { await collect(); throw new Error('expected rejection'); } catch (error) {
+        expect(error).toMatchObject({ code: 'CONTENT_FILTER' });
+        expect(String(error)).toContain('内容安全检查');
+        expect(String(error)).not.toContain('private');
+      }
+    }
+    // A numeric code is provider-specific; other gateways cannot claim this meaning.
+    const other = new StudioChatAdapter(() => ({ baseURL: 'https://fixture.example', apiKey: 'fixture', model: 'fixture' }));
+    globalThis.fetch = (async () => Response.json({ error: { code: '1301', message: 'private' } }, { status: 400 })) as unknown as typeof fetch;
+    await expect((async () => { for await (const _chunk of other.stream({ model: 'fixture', messages: [] } as unknown as GenerateOptions)) {} })()).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+  } finally { globalThis.fetch = original; }
+});
+
+test("provider error inspection bounds bodies and cancels stalled error streams", async () => {
+  const original = globalThis.fetch;
+  const adapter = new StudioChatAdapter(() => ({ baseURL: 'https://fixture.example', apiKey: 'fixture', model: 'fixture' }));
+  try {
+    for (const stalled of [false, true]) {
+      let cancelled = false;
+      globalThis.fetch = (async () => new Response(new ReadableStream({
+        start(controller) { if (!stalled) controller.enqueue(new Uint8Array(16_385)); },
+        cancel() { cancelled = true; },
+      }), { status: 400 })) as unknown as typeof fetch;
+      await expect((async () => { for await (const _chunk of adapter.stream({ model: 'fixture', messages: [] } as unknown as GenerateOptions)) {} })()).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+      expect(cancelled).toBe(true);
+    }
+  } finally { globalThis.fetch = original; }
+}, 3000);
+
+test("native retries exhaust a finite budget, never retry authentication or content rejection, and cancellation stops backoff", async () => {
   const home = await mkdtemp(path.join(tmpdir(), "studio-retry-budget-")), repo = new StudioRepository(path.join(home, "db.sqlite"));
   const original = globalThis.fetch;
-  let requests = 0, status = 503;
+  let requests = 0, status = 503, contentRejected = false;
   class FastAdapter extends StudioChatAdapter {
     override providerRetryPolicy() { return resolveRetryPolicy({ mode: "normal", maxRetries: 2, backoff: { initialDelayMs: 10, maxDelayMs: 20, jitterRatio: 0 } }, "test"); }
   }
-  globalThis.fetch = (async () => { requests++; return new Response("private", { status }); }) as unknown as typeof fetch;
+  globalThis.fetch = (async () => { requests++; return new Response(contentRejected ? JSON.stringify({ error: { code: 'content_policy_violation', message: 'private' } }) : "private", { status }); }) as unknown as typeof fetch;
   const runtime = await StudioRuntime.create({ home, repository: repo, adapter: new FastAdapter(() => ({ baseURL: "https://fixture.example", apiKey: "fixture", model: "fixture" })), provider: "test", model: "fixture", skillRoots: [] });
   try {
     const run = async (id: string) => { const c = repo.conversation("research", id); await runtime.prompt(c, "继续"); const { agent } = await runtime.get(c); await agent.whenIdle(); return agent.session.snapshotEvents(); };
     let events = await run("server"); expect(requests).toBe(3); expect(events.filter(e => e.type === "llm/retry")).toHaveLength(2);
     expect(events.findLast(e => e.type === "turn/end")?.data).toMatchObject({ reason: { kind: "error", error: { code: "SERVER" } } });
     status = 401; requests = 0; events = await run("auth"); expect(requests).toBe(1); expect(events.filter(e => e.type === "llm/retry")).toHaveLength(0);
+    status = 400; requests = 0; contentRejected = true; events = await run('content'); expect(requests).toBe(1); expect(events.filter(e => e.type === 'llm/retry')).toHaveLength(0);
+    expect(events.findLast(e => e.type === 'turn/end')?.data).toMatchObject({ reason: { kind: 'error', error: { code: 'CONTENT_FILTER' } } });
+    contentRejected = false;
     status = 503; requests = 0; const c = repo.conversation("research", "cancel");
     const { agent } = await runtime.get(c);
     // Cancel at the retry notification. Waiting for prompt's durable flush

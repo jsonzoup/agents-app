@@ -28,6 +28,8 @@ test("selected generation persists one goal in the original session, preserves d
     expect(intent.data.text).toContain("公众号、小红书"); expect(intent.data.text).not.toContain("project_read");
     expect((intent.data.task as any).instructions).toContain("没有勾选内容，不重写已有正文");
     expect(repo.get("generation_request", first.intentId)?.data.selection).toEqual(selection);
+    await expect(service.tools(conversation).image_generate_submit.execute({prompt:'不应生成未选择的竖版知识贴图',role:'illustration',format:'cards',size:'1024x1536',expectedRevision:saved.revision,idempotencyKey:'wrong-scope'},new AbortController().signal)).rejects.toThrow('不在本轮所选生成范围');
+    expect(repo.list('job').total).toBe(0);
     expect(repo.get("project", project.id)?.data.body).toBe("用户手工保存的正文");
     expect(repo.list("intent").total).toBe(1);
     expect(() => service.requestGeneration(project.id, selection, saved.revision, "second")).toThrow("仍在处理");

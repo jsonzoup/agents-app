@@ -10,7 +10,7 @@ import { canonicalUrl, archiveDocument, digest } from "./domain";
 import { StudioRepository, StudioError } from "./repository";
 import { sourcePolicy, sourcePolicyVersion, effectiveSourcePolicy, policyUrlAllowed, knowledgeDocumentReason, irrelevantPage, catalogPolicyForUrl } from "./source-policy";
 
-export type SourceFeed = { smartPolicy?: import("./source-policy").SourcePolicy; smartRuleId?: string; title: string; url: string; feedUrl?: string; type: "web" | "rss" | "github" | "api"; status: "pending" | "verifying" | "verified" | "rejected" | "degraded" | "disabled"; enabled: boolean; disabledByUser?: boolean; reason?: string; verifiedDocument?: string; verifiedPolicyVersion?: string; lastVerifiedAt?: string; lastAttemptAt?: string; failureCode?: string; catalogVersion: string; researchRef: string; cursor?: { seen: string[]; checkedAt: string }; lenses?: string[]; category?: string; discoveryOnly?: boolean };
+export type SourceFeed = { smartPolicy?: import("./source-policy").SourcePolicy; smartRuleId?: string; title: string; url: string; feedUrl?: string; type: "web" | "rss" | "github" | "api"; status: "pending" | "verifying" | "verified" | "connected" | "rejected" | "degraded" | "disabled"; enabled: boolean; disabledByUser?: boolean; reason?: string; verifiedDocument?: string; verifiedPolicyVersion?: string; lastVerifiedAt?: string; lastAttemptAt?: string; failureCode?: string; catalogVersion: string; researchRef: string; cursor?: { seen: string[]; checkedAt: string }; lenses?: string[]; category?: string; discoveryOnly?: boolean };
 const entries = [
   ["hf-blog", "Hugging Face", "https://huggingface.co/blog", "https://huggingface.co/blog/feed.xml"],
   ["openreview", "OpenReview", "https://openreview.net/"], ["artificial-analysis", "Artificial Analysis", "https://artificialanalysis.ai/"],
@@ -78,6 +78,8 @@ const entries = [
   ["ai-business", "AI Business", "https://aibusiness.com/", "https://aibusiness.com/rss.xml"],
   ["the-rundown", "The Rundown AI", "https://www.therundown.ai/news"],
   ["the-neuron", "The Neuron", "https://www.theneuron.ai/", "https://www.theneuron.ai/feed/"],
+  ["aihot", "AIHot 精选与热点", "https://aihot.news/", "https://aihot.news/feed.xml"],
+  ["ainews", "AiNews", "https://www.ainews.com/"],
 ] as const;
 const excluded = new Set(["nature-mi", "reuters", "ft", "mit-tr", "bloomberg", "wired"]);
 // Discovery routing only: a publisher's category never classifies the
@@ -88,7 +90,7 @@ export const sourceRules = [
   { category: "business", ids: ["sequoia-stories", "a16z", "mollick", "nvidia-investors", "venturebeat-ai", "ai-business"], lenses: ["investor", "ceo", "product"], discoveryOnly: false, question: "谁承担成本、谁获得收入，普通人的选择如何变化？", require: "区分投资观点、厂商口径和经营数据，缺少数据明确列为缺口。" },
   { category: "education", ids: ["karpathy", "hf-learn", "distill", "stanford-cs229", "harvard-cs50ai", "deeplearning-courses", "stanford-vision"], lenses: ["educator", "enthusiast", "researcher"], discoveryOnly: true, question: "哪个机制能解释读者遇到的现实问题？", require: "课程首页、日程和视频目录只用于发现；引用公开文字章节或讲义原文。" },
   { category: "policy", ids: ["nist", "cac", "stanford-hai"], lenses: ["ceo", "researcher", "educator", "enthusiast"], discoveryOnly: false, question: "政策和社会影响具体改变了哪些人的处境？", require: "核对原文生效时间、地区和适用对象，区分建议与已生效规定。" },
-  { category: "community", ids: ["hacker-news", "tldr-ai", "the-batch", "the-rundown", "the-neuron", "qbitai", "latent-space", "interconnects", "reuters", "ft", "mit-tr", "techcrunch", "bloomberg", "wired", "verge", "cnbc", "ap"], lenses: ["enthusiast", "product", "investor", "educator"], discoveryOnly: false, question: "讨论中的判断能否找到独立原文支持或反证？", require: "聚合和评论作为线索，免费完整文章才可归档；转载不增加独立证据数。" },
+  { category: "community", ids: ["aihot", "ainews", "hacker-news", "tldr-ai", "the-batch", "the-rundown", "the-neuron", "qbitai", "latent-space", "interconnects", "reuters", "ft", "mit-tr", "techcrunch", "bloomberg", "wired", "verge", "cnbc", "ap"], lenses: ["enthusiast", "product", "investor", "educator"], discoveryOnly: false, question: "讨论中的判断能否找到独立原文支持或反证？", require: "聚合和评论作为线索，免费完整文章才可归档；转载不增加独立证据数。" },
   { category: "primary", ids: ["hf-blog", "artificial-analysis", "deepseek-projects", "qwen-blog", "moonshot-projects", "anthropic-research", "openai-news", "anthropic-news", "deepmind", "meta-ai", "nvidia", "world-labs", "lilian-weng", "raschka", "deepseek-models", "qwen-research", "landing-ai", "microsoft-research", "google-research", "mit-csail", "baai", "pku-ai", "nvidia-blog"], lenses: ["researcher", "product", "investor", "developer", "ceo", "educator", "enthusiast"], discoveryOnly: false, question: "哪些实际变化值得解释，哪些仍只是发布方的主张？", require: "读取具体技术报告、模型卡或正文，保留归属、时间、限制与反证。" },
 ] as const;
 export const sourceCatalog = entries.map(([id, title, url, ...rest]) => {
@@ -159,7 +161,7 @@ async function publicFetchOnce(raw: string, signal: AbortSignal) {
   }
   throw new Error("重定向次数过多。");
 }
-function plainHtml(html: string) {
+export function plainHtml(html: string) {
   return html.replace(/<(script|style|nav|footer|header|form|noscript|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, "").replace(/<\/(?:p|div|section|h[1-6]|li|blockquote)>/gi, "\n\n").replace(/<br\s*\/?\s*>/gi, "\n").replace(/<(?:[^"'<>]|"[^"]*"|'[^']*')*>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/[ \t]+/g, " ").replace(/\n\s*\n/g, "\n\n").trim();
 }
 function articleBodies(raw: string, hostname?: string) {
@@ -180,13 +182,16 @@ function articleBodies(raw: string, hostname?: string) {
       if (opened.body) result.push(raw.slice(opened.start, match.index));
     } else if (!/\/$/.test(match[0].slice(0, -1)) && !["img", "br", "hr", "meta", "link", "input", "source", "wbr"].includes(tag)) {
       const classes = match[0].match(/class=["']([^"']*)["']/i)?.[1]?.split(/\s+/) ?? [];
-      stack.push({ tag, start: match.index! + match[0].length, body: tag === "d-article" || /\bitemprop=["']articleBody["']/i.test(match[0]) || classes.some(name => ["article-body", "article-content", "entry-content", "post-content", "blogmark-body", "ArticleBase-BodyContent", "ltx_document", "notebody", "nist-page__region--content"].includes(name)) || tag === "div" && classes.includes("article") || hostname === "ai.meta.com" && classes.includes("_7h8s") });
+      stack.push({ tag, start: match.index! + match[0].length, body: tag === "d-article" || /\bitemprop=["']articleBody["']/i.test(match[0]) || classes.some(name => ["article-body", "article-content", "entry-content", "post-content", "blogmark-body", "ArticleBase-BodyContent", "ltx_document", "notebody", "nist-page__region--content"].includes(name)) || tag === "div" && classes.includes("article") || hostname === "ai.meta.com" && classes.includes("_7h8s") || hostname === "www.ainews.com" && classes.includes("dream-post-content-doc") });
     }
   }
   return result;
 }
 export function extractPublicHtml(raw: string, url?: string) {
-  if (/"isAccessibleForFree"\s*:\s*(?:false|"false")|class=["'][^"']*(?:paywall|subscription-wall)|sign in to (?:read|continue)|subscribe to (?:read|continue)|登录后阅读|付费阅读|订阅后阅读/i.test(raw)) throw new StudioError("NOT_PUBLIC", "原文受付费或登录限制，不能作为证据。", 422);
+  // Beehiiv serializes unused login/paywall translation strings in scripts.
+  // Check visible markup for access prompts, while retaining explicit structured paywall declarations.
+  const accessMarkup = url && new URL(url).hostname === 'www.ainews.com' ? raw.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '') : raw;
+  if (/"isAccessibleForFree"\s*:\s*(?:false|"false")/i.test(raw) || /class=["'][^"']*(?:paywall|subscription-wall)|sign in to (?:read|continue)|subscribe to (?:read|continue)|登录后阅读|付费阅读|订阅后阅读/i.test(accessMarkup)) throw new StudioError("NOT_PUBLIC", "原文受付费或登录限制，不能作为证据。", 422);
   // Some publishers use <article> for related model/repository cards inside a
   // larger <main>. The first card must not replace the complete article body.
   const bodies = articleBodies(raw, url ? new URL(url).hostname : undefined).map(html => ({ html, text: plainHtml(html) })).filter(item => item.text.length >= 400).sort((a, b) => b.text.length - a.text.length);

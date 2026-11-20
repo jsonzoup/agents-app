@@ -38,3 +38,7 @@ coverage/
 
 # Adapter dependencies are supplied by the application
 /apps/adapters/dsh-ui/node_modules
+
+# Draft Studio local runtime and packaged build artifacts
+/apps/draft-studio/.runtime/
+/apps/draft-studio/releases/

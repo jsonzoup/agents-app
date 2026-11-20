@@ -11,7 +11,7 @@ export type EventEntry = { seq: number; id: string; conversationId: string; kind
 export type JobState = "queued" | "running" | "waiting" | "cancelling" | "cancelled" | "succeeded" | "failed" | "interrupted";
 export type StudioJob = { kind: string; ownerType: OwnerType; ownerId: string; conversationId?: string; state: JobState; attempt?: number; input: unknown; result?: unknown; error?: string; errorCode?: string; checkpoint?: unknown; remoteId?: string; submission?: "not_submitted" | "submitted" | "unknown"; config: unknown };
 export class StudioError extends Error {
-  constructor(public code: string, message: string, public status = 409) { super(message); }
+  constructor(public code: string, message: string, public status = 409, public issues: {path:string;code:string;message:string;actual?:string;expected?:string}[] = []) { super(message); }
 }
 
 /** Record-level authority for the new workflow; shares the business database, never scans Home. */
@@ -326,7 +326,7 @@ export class StudioRepository {
         coalesce((SELECT e.created_at FROM studio_events e WHERE e.conversation_id=c.id ORDER BY e.seq DESC LIMIT 1),c.created_at)
       FROM studio_conversations c WHERE c.owner_id NOT LIKE 'review:%' AND NOT EXISTS(SELECT 1 FROM studio_records d WHERE d.kind='deleted_owner' AND d.id=c.owner_type||':'||c.owner_id) AND (
         EXISTS (SELECT 1 FROM studio_records i WHERE i.kind='intent' AND i.status IN ('queued','dispatching') AND json_extract(i.data,'$.conversation.id')=c.id)
-        OR (SELECT json_extract(e.data,'$.waitingForUser') FROM studio_events e WHERE e.conversation_id=c.id AND e.kind='harness.status' ORDER BY e.seq DESC LIMIT 1)=1
+        OR ((SELECT json_extract(e.data,'$.waitingForUser') FROM studio_events e WHERE e.conversation_id=c.id AND e.kind='harness.status' ORDER BY e.seq DESC LIMIT 1)=1 AND NOT ((EXISTS (SELECT 1 FROM studio_records s WHERE s.kind='source_recognition' AND s.id=c.owner_id AND s.status IN ('completed','needs_adapter','excluded','cancelled','failed')) OR (c.owner_type='research' AND EXISTS (SELECT 1 FROM studio_records r WHERE r.kind='research' AND r.id=c.owner_id AND json_extract(r.data,'$.finishedAt') IS NOT NULL))) AND (SELECT json_extract(e.data,'$.status') FROM studio_events e WHERE e.conversation_id=c.id AND e.kind='harness.status' ORDER BY e.seq DESC LIMIT 1)='idle' AND NOT EXISTS (SELECT 1 FROM studio_records j WHERE j.kind='job' AND json_extract(j.data,'$.ownerId')=c.owner_id AND j.status IN ('queued','running','waiting','cancelling'))))
         OR (SELECT json_extract(e.data,'$.status') FROM studio_events e WHERE e.conversation_id=c.id AND e.kind='harness.status' ORDER BY e.seq DESC LIMIT 1)='running')
     ), grouped AS (
       SELECT owner_type,owner_id,max(updated_at) updated_at,
@@ -342,7 +342,11 @@ export class StudioRepository {
     if (chats.some(chat=>this.db.prepare("SELECT 1 FROM studio_records WHERE kind='intent' AND status IN ('queued','dispatching') AND json_extract(data,'$.conversation.id')=? LIMIT 1").get(chat.id))) return "queued";
     const job = this.db.prepare("SELECT status FROM studio_records WHERE kind='job' AND status IN ('queued','running','waiting','cancelling') AND json_extract(data,'$.ownerType')=? AND json_extract(data,'$.ownerId')=? ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'cancelling' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END LIMIT 1").get(ownerType, ownerId) as { status: string } | undefined;
     const statuses=chats.map(chat=>this.db.prepare("SELECT data FROM studio_events WHERE conversation_id=? AND kind='harness.status' ORDER BY seq DESC LIMIT 1").get(chat.id) as {data:string}|undefined).filter(Boolean).map(row=>JSON.parse(row!.data) as {status:string;waitingForUser?:boolean});
-    const status=statuses.find(item=>item.status==='running'&&!item.waitingForUser)??statuses.find(item=>item.waitingForUser);
+    const terminalSource = ownerType === 'research' && ['completed','needs_adapter','excluded','cancelled','failed'].includes(String(this.get('source_recognition', ownerId)?.data.status ?? ''));
+    // A finished research cannot keep an old idle question alive. New admissions
+    // are checked above, and dispatch clears finishedAt before resuming work.
+    const terminalResearch = ownerType === 'research' && Boolean(this.get('research', ownerId)?.data.finishedAt);
+    const status=statuses.find(item=>item.status==='running'&&!item.waitingForUser)??statuses.find(item=>item.waitingForUser && !((terminalSource || terminalResearch) && item.status==='idle' && !job));
     if (status?.waitingForUser && !job) return "waiting";
     if (job || status?.status === "running") {
       // Persisted running events from a dead host are not proof of live work.
@@ -471,6 +475,12 @@ export class StudioRepository {
     }
   }
   usage(runId: string) { return this.db.prepare("SELECT resource,used FROM studio_budget WHERE run_id=?").all(runId); }
+  /** Preserve the previous round's counters before renewing user-authorized work. */
+  resetUsage(runId: string, roundId: string) {
+    const usage=this.usage(runId);
+    this.put('budget_round_history',roundId,{ownerId:runId,usage},0);
+    this.db.prepare('DELETE FROM studio_budget WHERE run_id=?').run(runId);
+  }
   refund(runId: string, resource: string) {
     this.db.prepare("UPDATE studio_budget SET used=max(0,used-1) WHERE run_id=? AND resource=?").run(runId, resource);
   }
