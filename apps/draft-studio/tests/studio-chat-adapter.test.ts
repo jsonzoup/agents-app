@@ -186,3 +186,9 @@ test("native retries exhaust a finite budget, never retry authentication or cont
     expect(requests).toBe(1); expect(agent.session.snapshotEvents().filter(e => e.type === "llm/retry-started")).toHaveLength(0);
   } finally { globalThis.fetch = original; await runtime.close(); repo.close(); await rm(home, { recursive: true, force: true }); }
 }, 10000);
+
+test("production chat retry policy accepts long provider cooldowns and gives rate limits bounded recovery", () => {
+  const adapter = new StudioChatAdapter(() => ({ baseURL: "https://fixture.example", apiKey: "fixture", model: "fixture" }));
+  expect(adapter.providerRetryPolicy("draft-studio-chat")).toMatchObject({ mode: "normal", maxRetries: 8, maxDelayMs: 120_000 });
+  expect(adapter.providerRetryPolicy("draft-studio-inspection")).toMatchObject({ mode: "normal", maxRetries: 3, maxDelayMs: 120_000 });
+});

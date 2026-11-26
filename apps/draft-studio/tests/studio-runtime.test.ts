@@ -5,6 +5,9 @@ import path from "node:path";
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from "@deepseek-ai/dsh-llm";
 import { StudioRepository } from "../lib/studio/repository";
 import { StudioRuntime } from "../lib/studio/runtime";
+import { StudioChatAdapter } from "../lib/studio/chat-adapter";
+import { StudioService } from "../lib/studio/service";
+import { textModelPresets } from "../lib/studio/text-models";
 
 class ScriptAdapter extends LlmAdapter {
   requests: GenerateOptions[] = [];
@@ -46,6 +49,48 @@ test("legacy context readings recover routed capacity without generating or rewr
     expect(restoredAdapter.requests).toHaveLength(1);
   } finally { await runtime.close(); repository.close(); await rm(home, { recursive: true, force: true }); }
 }, 20000);
+
+test("existing GLM-5.3 Flash sessions show 512000 and dispatch input above the old 65536 limit", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "draft-glm-context-")), repository = new StudioRepository(path.join(home, "db.sqlite"));
+  const { model, url } = textModelPresets.bigmodel;
+  class GlmFixture extends StudioChatAdapter {
+    legacy = true;
+    fixture = new ScriptAdapter();
+    override async resolveModel(provider: string, modelId: string) {
+      const info = await super.resolveModel(provider, modelId);
+      return this.legacy ? { ...info, context: { contextWindow: 65_536 } } : info;
+    }
+    override stream(request: GenerateOptions) { return this.fixture.stream(request); }
+  }
+  const adapter = new GlmFixture(() => ({ model, baseURL: url, apiKey: "fixture" }));
+  const options = { home, repository, adapter, provider: "draft-studio-chat", model, skillRoots: [] };
+  let runtime = await StudioRuntime.create(options);
+  try {
+    const chat = repository.conversation("project", "legacy-glm");
+    await runtime.prompt(chat, "Remember the original evidence.");
+    await (await runtime.get(chat)).agent.whenIdle();
+    const saved = await runtime.contextStatus(chat);
+    expect(saved.pressure.contextWindow).toBe(65_536);
+    await runtime.close();
+    repository.put("session_config", chat.id, { providers: { chat: { model } } }, 0);
+    repository.put("chat_context", chat.id, saved, 0);
+    const service = new StudioService(home, repository);
+    try {
+      expect(await service.conversationContext(chat)).toMatchObject({ ...saved, pressure: { ...saved.pressure, contextWindow: 512_000 } });
+    } finally { await service.close(); }
+
+    adapter.legacy = false;
+    runtime = await StudioRuntime.create(options);
+    const input = "Evidence details. ".repeat(16_000);
+    expect(input.length / 4).toBeGreaterThan(65_536);
+    await runtime.prompt(chat, input);
+    const { agent } = await runtime.get(chat); await agent.whenIdle();
+    expect(adapter.fixture.requests).toHaveLength(2);
+    expect(JSON.stringify(adapter.fixture.requests[1]?.messages)).toContain(input);
+    expect(agent.session.requestContext()?.contextWindow).toBe(512_000);
+    expect((await runtime.contextStatus(chat)).pressure.contextWindow).toBe(512_000);
+  } finally { await runtime.close(); repository.close(); await rm(home, { recursive: true, force: true }); }
+}, 30000);
 
 test("inspect-only session materializes its header and an older empty diagnostic keeps its identity", async () => {
   const home = await mkdtemp(path.join(tmpdir(), "draft-empty-session-")), repository = new StudioRepository(path.join(home, "db.sqlite"));

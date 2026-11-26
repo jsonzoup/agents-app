@@ -7,10 +7,12 @@ export const textModelPresets = {
 } as const;
 export const defaultTextModel = textModelPresets.bigmodel;
 /** Provider capacity is separate from the application's compaction policy. */
+export function knownTextModelLimits(model: string) {
+ if (model === 'glm-5.3-flash') return { contextWindow: 512_000, maxOutputTokens: 8_192 };
+ if (/^mimo-v2\.6-(?:flash|pro|pro-ultraspeed)$/.test(model)) return { contextWindow: 1_048_576, maxOutputTokens: 131_072 };
+}
 export function textModelLimits(model: string) {
- return /^mimo-v2\.6-(?:flash|pro|pro-ultraspeed)$/.test(model)
-  ? { contextWindow: 1_048_576, maxOutputTokens: 131_072 }
-  : { contextWindow: 65_536, maxOutputTokens: 8_192 };
+ return knownTextModelLimits(model) ?? { contextWindow: 65_536, maxOutputTokens: 8_192 };
 }
 function parseEndpoint(value: string) { try { return new URL(value); } catch { return undefined; } }
 /** Match a credential to its API base, never a model name or another host. */

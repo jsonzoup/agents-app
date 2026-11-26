@@ -1,3 +1,4 @@
+import { seriesContentContext } from './series-content-policy';
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { digest } from "./domain";
@@ -30,14 +31,14 @@ export const seriesPlanPatchSchema = z.object({
   episodes: seriesLearningSchema.shape.episodes.max(4).optional(),
   gaps: seriesLearningSchema.shape.gaps.optional(), finalize: z.boolean().default(false),
 }).strict();
-const seriesReaderInstructions = "系列面向目标读者的认知与阅读兴趣来组织。先结合 audience 和 goal 判断读者已经知道什么、尚不理解什么、在意什么，再从他们能辨认的具体问题、熟悉的场景或真实困惑切入，逐期增加必要的新认识。读者未填写时根据目标合理推断，并在规划依据中说明，不一律假设为零基础或泛泛的普通人。系列介绍、大纲名称、各期标题、摘要、正文和封面文案都不要用‘课程’二字作系列包装，也不要用‘第几课’‘课时’‘教学目标’‘学员’等授课口吻；内部仍按期次管理进度。大纲中的每一期要让读者看出‘这和我有什么关系、能解开什么疑问’，用准确、有吸引力且在其认知范围内的语言命名，不堆砌学科目录或术语。知识顺序可以系统化，但表达须自然带出前后关联和本期新增的认识；专业读者可以保留相应深度，新术语在首次需要时解释。吸引力来自具体问题、可信事实和理解后的收获，不制造焦虑，不夸大效果，不虚构读者处境，不机械套用‘对普通人来说’。已有大纲若带有授课措辞，本期对外标题和内容仍按此要求表达，已开始及已完成的章节记录保持不动，后续大纲调整经用户审核。";
+const seriesReaderInstructions = "系列面向目标读者的认知与阅读兴趣来组织。先结合 audience 和 goal 判断读者已经知道什么、尚不理解什么、在意什么，再从他们能辨认的具体问题、熟悉的场景或真实困惑切入，逐期增加必要的新认识。读者未填写时根据目标合理推断，并在规划依据中说明，不一律假设为零基础或泛泛的普通人。系列介绍、大纲名称、各期标题、摘要、正文和封面文案都不要用‘课程’二字作系列包装，也不要用‘第几课’‘课时’‘教学目标’‘学员’等授课口吻；内部仍按期次管理进度。大纲中的每一期要让读者看出‘这和我有什么关系、能解开什么疑问’，用准确、有吸引力且在其认知范围内的语言命名，不堆砌学科目录或术语。大纲模式的知识顺序可以系统化，表达自然带出前后关联和本期新增的认识；无大纲模式每篇独立解释，不作跨期承接；专业读者可以保留相应深度，新术语在首次需要时解释。吸引力来自具体问题、可信事实和理解后的收获，不制造焦虑，不夸大效果，不虚构读者处境，不机械套用‘对普通人来说’。已有大纲若带有授课措辞，本期对外标题和内容仍按此要求表达，已开始及已完成的章节记录保持不动，后续大纲调整经用户审核。";
 export const seriesPlanningInstructions = "长大纲必须分批持久保存，避免一次生成所有期次的大参数导致模型超时。先 tool_contract_read series_plan_patch；首批提交完整 outline、rationale 和少量已精读 materials，之后每次只提交 2—4 期简明 episodes（按完整 chapter 名 upsert，prerequisites 必须逐字对应前面的完整章节名，不能用简称）。每次用返回的 revision 作为 expectedRevision；不重传已保存的 materials/episodes。每批保存后仍为 planning，不可审核；全部期次策划齐备后 series_plan_patch 只传 finalize=true、最新版本和新幂等键提交审核。project_read 可恢复已保存进度。单次保存 series_outline_save 仍兼容简短或旧版大纲，但长系列优先分批工具。proposedOutline 若存在是用户编辑的章节建议，须同步检查材料与依赖后保存供重新审核；不能忽略。保存大纲时提供 learning：materials 登记真实原文 evidence 摘录、用途与阅读定位；episodes 用完整 chapter 名对应每期核心问题、收获、前置章节、新概念、边界、材料 ID、贯穿例子、专业深度、图解职责和承接。临近期次精细策划，远期期次可渐进细化；gaps 如实列出待补资料。不得编造资料 ID 或引文。" + "当前任务仅研究并规划系列大纲，不能生成任何一期文章、图片或视频，不能创建选题或作品。先加载 draft-studio-research；project_read 的 seriesPlan 提供目标、读者、可选大纲要求、用户调整意见、原大纲和锁定章节。实际查阅可靠资料，设计循序渐进、每期范围适中且互不重复的大纲；保留已完成和正在进行的章节，只调整未来章节。使用 series_outline_save 保存完整章节列表与规划依据（说明资料来源、先后依赖和边界），expectedRevision 取 seriesPlan.revision。用户在本会话提出调整意见时，重新 project_read 读取最新大纲和版本，使用新的 idempotencyKey 调用同一工具覆盖大纲；待审核大纲可以直接修改，不需要先让用户处理旧版审核。已确认大纲也可修改未开始章节，保存后重新进入待审核，用户确认前不会开始新一期。保存后等待用户审核，绝不自行批准或启动系列。最后 research_finish 结束本轮规划。" + seriesReaderInstructions + seriesLearningInstructions;
 export type SeriesEpisode = {
   seriesId: string; sequence: number; title: string; chapter: string; status: "running" | "failed" | "completed";
   projectId: string; generation: GenerationSelection; context: string; attempts: number;
   startedAt: string; completedAt?: string; failureReason?: string; deliveryId?: string; summary?: string; contentHash?: string; bodyHash?: string; contentText?: string; memory?: SeriesMemory;
 };
-export const seriesInstructions = "读取冻结的 planRevision、rationale、episodePlan、materials 和 readerFeedback。本期有策划则按其问题、前置和边界创作；缺少细化策划或资料时先精读补研，不把规划意图当作历史已讲内容。正文稳定后可 series_memory_save 登记实际讲到的概念、术语、案例、覆盖问题和遗留问题，quote 必须逐字来自当前正文；正文改变后重新登记，只有匹配交付正文的记忆会进入后续期次。" + "这是系列的一期独立研究与创作。系列上下文包含目标、读者、大纲和历史，不依赖前一会话。先用 project_read 读取 series；按需传 seriesQuery 检索全部历史，seriesOffset 翻页，seriesSequence 与 seriesCharacterOffset 读取某期已交付正文。历史作品用于连续性和去重，事实须回查原文。大纲模式只完成本期章节，承接前置知识、不抢写后续；持续主题模式先检索历史再选择新问题。相同事件只有出现新证据、新进展或新解释才再次写，明确相比旧期新增了什么。先完成当前作品自己的研究简报与证据绑定，再创作所选内容，不另建作品或选题。最终通过现有 delivery_save 保存所选内容的完整交付，不能以聊天声称完成代替真实产物；进度由宿主核验推进。" + seriesReaderInstructions + seriesLearningInstructions;
+export const seriesInstructions = "读取冻结的 planRevision、rationale、episodePlan、materials 和 readerFeedback。本期有策划则按其问题、前置和边界创作；缺少细化策划或资料时先精读补研，不把规划意图当作历史已讲内容。正文稳定后可 series_memory_save 登记实际讲到的概念、术语、案例、覆盖问题和遗留问题，quote 必须逐字来自当前正文；正文改变后重新登记，只有匹配交付正文的记忆会进入后续期次。" + "这是系列的一期独立研究与创作。系列上下文包含目标、读者、大纲和历史，不依赖前一会话。先用 project_read 读取 series；按需传 seriesQuery 检索全部历史，seriesOffset 翻页，seriesSequence 与 seriesCharacterOffset 读取某期已交付正文。按 series.mode 和 contentInstructions 区分两种模式。历史作品不是事实证据，事实须回查原文。大纲模式只完成本期章节，承接前置知识、不抢写后续；无大纲持续主题模式先检索历史再选择新问题，历史只用于内部去重，成品不提及、不引用其他期，各篇相互独立。相同事件只有出现新证据、新进展或新解释才再次写；无大纲模式直接解释新证据和进展，不在文章中对照旧期。先完成当前作品自己的研究简报与证据绑定，再创作所选内容，不另建作品或选题。最终通过现有 delivery_save 保存所选内容的完整交付，不能以聊天声称完成代替真实产物；进度由宿主核验推进。" + seriesReaderInstructions + seriesLearningInstructions;
 const nextAt = (value: SeriesInput, now: number) => new Date(nextDailyOccurrence([value.time], value.timeZone, now)).toISOString();
 const localDay = (at: number, zone: string) => new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" }).format(at);
 
@@ -217,13 +218,13 @@ export class StudioSeries {
       const sequence = value.outline.indexOf(chapter) + 1, episode = this.repo.get<SeriesEpisode>("series_episode", `${id}:${sequence}`);
       return { sequence, chapter, completed: episode?.data.status === "completed", memory: episode?.data.status === "completed" ? compactSeriesMemory(episode.data.memory) : undefined, summary: episode?.data.status === "completed" ? episode.data.summary?.slice(0, 800) : undefined };
     });
-    return { id, title: value.title, goal: value.goal, audience: value.audience, mode: value.mode, outlineStatus: value.outlineStatus,
+    return seriesContentContext({ id, title: value.title, goal: value.goal, audience: value.audience, mode: value.mode, outlineStatus: value.outlineStatus,
       references: value.references ?? "", readerFeedback: value.readerFeedback ?? "",
       planRevision: plan?.revision, rationale: plan?.data.rationale, episodePlan, prerequisites, materials, materialGaps: plan?.data.learning?.gaps ?? [],
       materialGuidance: "verified_excerpt 仅表示指定版本中的连续摘录已核验，不代表整章精读；事实仍须 document_read 回查，已删除资料需替换。",
       outline: value.outline.slice(Math.max(0, value.currentIndex - 2), value.currentIndex + 6).map((chapter, index) => ({ sequence: Math.max(0, value.currentIndex - 2) + index + 1, chapter })), outlineTotal: value.outline.length,
       completed: value.currentIndex, sequence: value.currentIndex + 1, chapter: value.mode === "outline" ? value.outline[value.currentIndex] ?? null : "围绕系列目标寻找尚未覆盖的新问题",
-      generation: value.generation, history: { ...history, items: history.items.slice(0, 5), nextOffset: history.total > 5 ? 5 : null }, historyGuidance: "project_read 的 seriesQuery 搜索全部已完成期次；seriesOffset 翻页；seriesSequence 读取历史交付正文（可按 seriesCharacterOffset 续读）。" };
+      generation: value.generation, history: { ...history, items: history.items.slice(0, 5), nextOffset: history.total > 5 ? 5 : null }, historyGuidance: "project_read 的 seriesQuery 搜索全部已完成期次；seriesOffset 翻页；seriesSequence 读取历史交付正文（可按 seriesCharacterOffset 续读）。" });
   }
   projectContext(projectId: string, query = "", offset = 0, sequence?: number, characterOffset = 0) {
     const link = this.repo.get<{ episodeId: string }>("series_project", projectId);
@@ -237,7 +238,7 @@ export class StudioSeries {
       const body = edition && edition.data.body || previous.data.contentText || "";
       reading = { sequence, title: previous.data.title, body: body.slice(characterOffset, characterOffset + 6000), characterOffset, totalCharacters: body.length, nextCharacterOffset: characterOffset + 6000 < body.length ? characterOffset + 6000 : null, evidence: edition && edition.data.evidence, memory: previous.data.memory };
     }
-    return { ...JSON.parse(episode.data.context), episodeId: episode.id, generation: episode.data.generation, history: this.history(episode.data.seriesId, query, offset), reading };
+    return seriesContentContext({ ...JSON.parse(episode.data.context), episodeId: episode.id, generation: episode.data.generation, history: this.history(episode.data.seriesId, query, offset), reading });
   }
   saveMemory(projectId: string, raw: unknown, expectedRevision: number, key: string) {
     const value = seriesMemorySchema.parse(raw);
@@ -253,7 +254,7 @@ export class StudioSeries {
   projectSnapshot(projectId: string) {
     const link = this.repo.get<{ episodeId: string }>("series_project", projectId);
     const episode = link && this.repo.get<SeriesEpisode>("series_episode", link.data.episodeId);
-    return episode ? { ...JSON.parse(episode.data.context), episodeId: episode.id, episodeStatus: episode.data.status } : undefined;
+    return episode ? seriesContentContext({ ...JSON.parse(episode.data.context), episodeId: episode.id, episodeStatus: episode.data.status }) : undefined;
   }
   projectReviewContext(projectId: string) {
     const snapshot = this.projectSnapshot(projectId);

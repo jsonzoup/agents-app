@@ -14,7 +14,7 @@ type Props = {
   pressure?: ContextPressure;
   contextError?: string; compacting?: boolean;
   onUpload: (file: File) => Promise<void>; onRemove: (id: string) => void;
-  onSend: (text: string, ids: string[]) => Promise<void>; onStop: () => Promise<void>; onCompact: () => Promise<void>;
+  onSend: (text: string, ids: string[]) => Promise<void>; onStop: () => Promise<void>;
 };
 const t = translate({ copy: "复制", close: "关闭", retry: "重试", ...zh, "input.commands": "添加附件" });
 const NativeInputBar = InputBar as React.ComponentType<Record<string, any>>;
@@ -60,7 +60,7 @@ export default function HarnessComposer(props: Props) {
   const renderSlot = (name: string) => {
     if (name === "conversation.input.attachments") return !!props.attachments.length && <div className="ds-attachment-chips">{props.attachments.map(value => <div className="ds-attachment-item" key={value.attachment.attachmentId}>{value.type === "image" ? <img src={`/api/studio${props.base.split("?")[0]}/attachments/image/${encodeURIComponent(value.attachment.attachmentId)}${props.base.includes("?") ? `?${props.base.split("?")[1]}` : ""}`} alt={value.attachment.name || "已粘贴图片"}/> : <span>{value.attachment.name ?? "附件"}</span>}<button type="button" onClick={() => props.onRemove(value.attachment.attachmentId)} aria-label={`移除附件 ${value.attachment.name ?? "图片"}`} title="移除附件"><X size={12}/></button></div>)}</div>;
     if (name === "conversation.input.left") return <><input ref={picker} type="file" hidden aria-label="上传附件" onChange={event => { const file = event.target.files?.[0]; if (file) void props.onUpload(file); event.target.value = ""; }}/>{props.uploading && <LoaderCircle className="ds-spin" size={16}/>}</>;
-    if (name === "conversation.input.right") return <HarnessContext pressure={props.pressure} running={props.running} compacting={props.compacting} refreshError={props.contextError} onCompact={props.onCompact}/>;
+    if (name === "conversation.input.right") return <HarnessContext pressure={props.pressure} compacting={props.compacting} refreshError={props.contextError}/>;
     return null;
   };
   return <div className="ds-native-composer"><NativeInputBar sessionId={props.base} variant="composer" t={t} placeholder="描述任务，或贴一个公开链接…"

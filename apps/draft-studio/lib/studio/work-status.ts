@@ -23,7 +23,7 @@ function executionFailure(repo:StudioRepository, conversationId:string, startedA
   if(!row)return;
   const failure=JSON.parse(row.data).data?.reason?.error;
   // Only mapped provider failures are user-facing; never expose raw requests.
-  return ({RATE_LIMIT:'文本模型请求受限（HTTP 429），已保留结果；请稍后继续本期。',TIMEOUT:'文本模型响应超时，已保留结果；请继续本期。',TRANSPORT:'文本模型连接中断，已保留结果；请继续本期。',AUTH:'文本模型认证失败，请检查服务配置后继续本期。',SERVER:'文本模型服务暂时异常，已保留结果；请稍后继续本期。'} as Record<string,string>)[failure?.code];
+  return ({RATE_LIMIT:'文本模型请求受限（HTTP 429），已保留本轮成果和原会话；系统会按服务商等待时间有限重试，若仍受限可稍后点击“继续本期”，不会重复已完成步骤。',TIMEOUT:'文本模型响应超时，已保留结果；请继续本期。',TRANSPORT:'文本模型连接中断，已保留结果；请继续本期。',AUTH:'文本模型认证失败，请检查服务配置后继续本期。',SERVER:'文本模型服务暂时异常，已保留结果；请稍后继续本期。'} as Record<string,string>)[failure?.code];
 }
 
 /** Called only at a verified delivery boundary, before the native loop stops.

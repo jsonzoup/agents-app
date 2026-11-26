@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import { StudioError, type StudioRepository } from "./repository";
 import { generationOutputs, type OutputKind } from "./generation";
 
@@ -11,6 +12,16 @@ export const compositionSchema = z.object({
 }).strict();
 export type Composition = z.infer<typeof compositionSchema>;
 export type SavedComposition = { projectId: string; contentHash: string; contentRevision: number; stale: boolean; value: Composition };
+
+function hasArticleSectionHeading(body: string) {
+  const blocks = fromMarkdown(body).children;
+  return blocks.some((block, index) => block.type === "heading" && block.depth === 2
+    && block.children.length > 0 && blocks[index + 1]?.type === "paragraph");
+}
+
+export function requireArticleSectionHeading(body: string) {
+  if (!hasArticleSectionHeading(body)) throw new StudioError("ARTICLE_SECTION_HEADING_MISSING", "图文正文需要用 Markdown 二级标题（## 小标题）组织主要段落。请用能概括该节内容的小标题，并在标题下面接正文，再提交图文。", 422);
+}
 /** Retain valid bindings independently: replacing one stale video must not be
  * blocked by an unrelated old illustration, nor discard the valid other side. */
 export function currentComposition(repo: StudioRepository, projectId: string, contentRevision: number, body: string, value: Composition): Composition {
@@ -28,7 +39,7 @@ export function currentComposition(repo: StudioRepository, projectId: string, co
 export function missingCompositionOutputs(outputs: OutputKind[], content: { title: string; shortTitle?: string; shortBody?: string; summary?: string; topics?: string[]; body: string }, value?: Composition) {
   const ready: Record<OutputKind, boolean> = {
     title: Boolean(content.title.trim()), short_title: Boolean(content.shortTitle?.trim()), summary: Boolean(content.summary?.trim()) && Array.from(content.summary ?? "").length >= 90 && Array.from(content.summary ?? "").length <= 100, short_text: Boolean(content.shortBody?.trim()) && Array.from(content.shortBody ?? "").length < 1000, topics: Boolean(content.topics?.length), text: Boolean(content.body.trim()),
-    rich_article: Boolean(content.body.trim() && value?.richArticle?.length && value.coverLandscape), cards: Boolean(value?.cards?.length),
+    rich_article: Boolean(outputs.includes("rich_article") && value?.richArticle?.length && value.coverLandscape && hasArticleSectionHeading(content.body)), cards: Boolean(value?.cards?.length),
     cover_portrait: Boolean(value?.coverPortrait), cover_landscape: Boolean(value?.coverLandscape), cover_toutiao: Boolean(value?.coverToutiao), cover_toutiao_list: Boolean(value?.coverToutiaoList),
     video_portrait: Boolean(value?.videos?.portrait), video_landscape: Boolean(value?.videos?.landscape),
   };

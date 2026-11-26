@@ -1,4 +1,4 @@
-import { LlmAdapter, LlmError, attributionHeaders, ToolCallId, offloadedImageText, type GenerateOptions, type StreamChunk } from "@deepseek-ai/dsh-llm";
+import { LlmAdapter, LlmError, attributionHeaders, ToolCallId, offloadedImageText, resolveRetryPolicy, type GenerateOptions, type StreamChunk, type ResolvedRetryPolicy } from "@deepseek-ai/dsh-llm";
 import type {ImageAttachmentRef} from '@deepseek-ai/dsh-attachment';
 import { isMiMoEndpoint, textModelLimits } from './text-models';
 import {miMoToolSchema} from './model-schema';
@@ -68,6 +68,16 @@ export class StudioChatAdapter extends LlmAdapter {
   constructor(private connection: (options?: GenerateOptions) => ChatConnection,
     private readImage?: (ref:ImageAttachmentRef,options:GenerateOptions)=>Promise<{mediaType:string;data:Uint8Array}>) { super(); }
   private supportsImages(connection:ChatConnection,model:string) {return Boolean(connection.inspectionImages?.length)||/^mimo-v2\.6-(?:flash|pro|pro-ultraspeed)$/.test(model);}
+  /** Provider 429s often carry a queue or quota wait longer than the Harness
+   * default 10 seconds. Keep the retry bounded, but accept a provider delay up
+   * to two minutes and allow a few more attempts before ending the round. */
+  override providerRetryPolicy(provider: string): ResolvedRetryPolicy {
+    return resolveRetryPolicy({
+      mode: "normal",
+      maxRetries: provider === "draft-studio-inspection" ? 3 : 8,
+      backoff: { initialDelayMs: 1000, maxDelayMs: 120_000, jitterRatio: 0.15 },
+    }, `draft-studio: provider "${provider}" retryPolicy`);
+  }
   override async resolveModel(provider: string, model: string) {
     const config = this.connection();
     const limits = textModelLimits(model);

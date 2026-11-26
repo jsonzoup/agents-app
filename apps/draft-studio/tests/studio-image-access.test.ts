@@ -8,10 +8,11 @@ import { StudioRepository } from "../lib/studio/repository";
 import { StudioService } from "../lib/studio/service";
 import { StudioMedia } from "../lib/studio/media";
 import { StudioExecutionBudget } from "../lib/studio/execution-budget";
-import { imageViewConnection, resolveImageInputs } from "../lib/studio/image-input";
+import { currentWechatCoverReference, imageViewConnection, resolveImageInputs } from "../lib/studio/image-input";
 import { seedEditorial } from "./fixtures/editorial";
 import { digest } from "../lib/studio/domain";
 import { studioRequestLimit, boundedRequest } from "../lib/studio/http";
+import { generationInstructions } from '../lib/studio/generation';
 
 async function fixture(run: (service: StudioService, png: Buffer) => Promise<void>) {
   const home = await mkdtemp(path.join(tmpdir(), "studio-image-access-"));
@@ -100,6 +101,85 @@ test("frozen media plans carry reference identity, submission is idempotent and 
   assert.deepEqual(job.data.input.referenceAssetIds, [asset.id]);
   await writeFile(path.join(service.home, asset.data.relativePath), Buffer.from("corrupt"));
   await assert.rejects(tools.image_submit.execute({ planId: plan.planId, itemId: "edit" }, signal));
+}));
+
+test("Toutiao media plans automatically freeze the current public-account cover as their visual reference", () => fixture(async (service, png) => {
+  const { project, conversation } = service.createProject("toutiao cover", "article", "toutiao-cover");
+  seedEditorial(service, project.id);
+  service.repo.put("visual_spec", project.id, { contentRevision: 1, stale: false }, 0);
+  const coverBytes = await sharp({ create: { width: 1536, height: 654, channels: 3, background: "#123456" } }).png().toBuffer();
+  const cover = await service.artifacts.save({ ownerType: "project", ownerId: project.id, bytes: coverBytes, extension: "png", mime: "image/png", role: "cover", title: "公众号封面", format: "cover_landscape", sourceRevision: 1, width: 1536, height: 654 });
+  service.repo.put("composition", project.id, { projectId: project.id, contentRevision: 1, contentHash: project.data.contentHash, stale: false, value: { coverLandscape: cover.id } }, 0);
+  assert.equal(currentWechatCoverReference(service.repo, project.id, 1), cover.id);
+  const plan: any = await service.tools(conversation).media_prepare.execute({ images: [{ id: "toutiao", prompt: "基于公众号封面适配头条文章版面，保持视觉统一", preset: "cover_toutiao" }], sceneIds: [] }, new AbortController().signal);
+  assert.deepEqual(plan.images[0].referenceAssetIds, [cover.id]);
+  assert.deepEqual(plan.images[0].referenceSources, [{ type: "asset", id: cover.id, sha256: digest(coverBytes) }]);
+  assert.equal(JSON.stringify(plan).includes(coverBytes.toString("base64")), false);
+  const input = {projectId:project.id,sessionId:conversation.sessionId,contentRevision:1,visualRevision:1,prompt:plan.images[0].prompt,role:'cover' as const,format:'cover_toutiao' as const,size:'1536x1024' as const,referenceAssetIds:plan.images[0].referenceAssetIds,referenceSources:plan.images[0].referenceSources};
+  const generated=await sharp({create:{width:1536,height:1024,channels:3,background:'green'}}).png().toBuffer();
+  let calls=0;
+  globalThis.fetch=(async(url,init)=>{
+    calls++; assert.equal(String(url),'https://image.example/v1/images/edits');
+    const body=JSON.parse(String(init?.body));assert.equal(body.size,'1536x1024');
+    assert.deepEqual(Buffer.from(body.image[0].split(',')[1],'base64'),coverBytes);
+    assert.match(body.prompt,/公众号宽幅封面/);assert.match(body.prompt,/重新排布/);assert.match(body.prompt,/839:654|3:2/);
+    return Response.json({data:[{b64_json:generated.toString('base64')}]});
+  }) as typeof fetch;
+  const media=new StudioMedia(service.repo,service.artifacts,service.settings);
+  const result=await media.image(input,{signal:new AbortController().signal,submitting(){},checkpoint(){}});
+  const meta=await sharp((await service.artifacts.read(result.assetId)).bytes).metadata();
+  assert.ok(Math.abs(meta.width!/meta.height!-839/654)<0.002);
+  assert.equal(calls,1);
+  const list=await media.image({...input,format:'cover_toutiao_list'},{signal:new AbortController().signal,submitting(){},checkpoint(){}});
+  const listMeta=await sharp((await service.artifacts.read(list.assetId)).bytes).metadata();
+  assert.equal(listMeta.width!/listMeta.height!,1.5);
+  assert.equal(calls,2);
+  const before=service.repo.get<any>('composition',project.id)!;
+  const replacementBytes=await sharp({create:{width:235,height:100,channels:3,background:'yellow'}}).png().toBuffer();
+  const replacement=await saveImage(service,project.id,replacementBytes);
+  service.repo.put('composition',project.id,{...before.data,value:{coverLandscape:replacement.id}},before.revision);
+  await assert.rejects(service.tools(conversation).image_submit.execute({planId:plan.planId,itemId:'toutiao'},new AbortController().signal),{code:'IMAGE_REFERENCE_CHANGED'});
+  const latest=service.repo.get<any>('composition',project.id)!;
+  service.repo.put('composition',project.id,{...latest.data,value:{}},latest.revision);
+  await assert.rejects(service.tools(conversation).image_submit.execute({planId:plan.planId,itemId:'toutiao'},new AbortController().signal),{code:'TOUTIAO_BASE_COVER_REQUIRED'});
+}));
+
+test('Toutiao preparation rejects missing or stale master, keeps the master first and allows only same-ratio local edits', () => fixture(async(service,png)=>{
+  const {project,conversation}=service.createProject('toutiao dependency','article','dependency');
+  seedEditorial(service,project.id);service.repo.put('visual_spec',project.id,{contentRevision:1,stale:false},0);
+  const t=service.tools(conversation), signal=new AbortController().signal;
+  const prepare=(refs:any={})=>t.media_prepare.execute({images:[{id:'t',preset:'cover_toutiao_list',prompt:'保持公众号的主题和视觉元素，适配头条列表',...refs}],sceneIds:[]},signal);
+  await assert.rejects(prepare(),{code:'TOUTIAO_BASE_COVER_REQUIRED'});
+  const unrelated=await saveImage(service,project.id,png,'cards');
+  await assert.rejects(prepare({referenceAssetIds:[unrelated.id]}),{code:'TOUTIAO_BASE_COVER_REQUIRED'});
+  const master=await saveImage(service,project.id,png);
+  service.repo.put('composition',project.id,{contentRevision:1,stale:false,value:{coverLandscape:master.id}},0);
+  await assert.rejects(prepare({referenceAssetIds:[master.id],preserveLayout:true}),{code:'TOUTIAO_REFLOW_REQUIRED'});
+  const plan:any=await prepare({referenceAssetIds:[unrelated.id]});
+  assert.deepEqual(plan.images[0].referenceAssetIds,[master.id,unrelated.id]);
+  const originalBytes=await sharp({create:{width:300,height:200,channels:3,background:'blue'}}).png().toBuffer();
+  const original=await service.artifacts.save({ownerType:'project',ownerId:project.id,bytes:originalBytes,extension:'png',mime:'image/png',role:'cover',title:'头条列表',format:'cover_toutiao_list',sourceRevision:1,width:300,height:200});
+  const edit:any=await prepare({referenceAssetIds:[original.id],preserveLayout:true});
+  assert.deepEqual(edit.images[0].referenceAssetIds,[original.id,master.id]);
+  await assert.rejects(t.media_prepare.execute({images:[{id:'base',preset:'cover_landscape',prompt:'生成新的公众号封面视觉主体'},{id:'t',preset:'cover_toutiao',prompt:'适配新封面的头条文章布局'}],sceneIds:[]},signal),{code:'TOUTIAO_BASE_COVER_REQUIRED'});
+  const row=service.repo.get('asset',master.id)!;service.repo.put('asset',master.id,{...row.data,stale:true},row.revision);
+  await assert.rejects(prepare(),{code:'TOUTIAO_BASE_COVER_REQUIRED'});
+  assert.equal(service.repo.list('job').total,0);
+}));
+
+test('selecting only Toutiao permits its missing public-account dependency, without permitting other images', () => fixture(async(service)=>{
+  const {project,conversation}=service.createProject('scope','article','scope');
+  seedEditorial(service,project.id);service.repo.put('visual_spec',project.id,{contentRevision:1,stale:false},0);
+  (service as any).executeIntent=async()=>{};
+  const selection={channels:['toutiao' as const],outputs:['cover_toutiao' as const],instruction:''};
+  service.requestGeneration(project.id,selection,1,'selected');
+  const tools=service.tools(conversation),signal=new AbortController().signal;
+  const plan:any=await tools.media_prepare.execute({images:[{id:'base',preset:'cover_landscape',prompt:'为头条前置生成统一风格的公众号宽幅封面'},{id:'other',preset:'cover_portrait',prompt:'此竖版封面不属于用户选择的内容'}],sceneIds:[]},signal);
+  const job:any=await tools.image_submit.execute({planId:plan.planId,itemId:'base'},signal);
+  assert.equal(job.data.state,'queued');
+  await assert.rejects(tools.image_submit.execute({planId:plan.planId,itemId:'other'},signal),{code:'GENERATION_SCOPE_MISMATCH'});
+  assert.match(generationInstructions(selection),/先生成并绑定/);
+  assert.match(generationInstructions(selection),/preserveLayout=false/);
 }));
 
 test("image_view reads real pixels with review disabled, for project assets and chat uploads; cache never certifies quality", () => fixture(async (service, png) => {

@@ -287,8 +287,9 @@ studio.post("/projects/:id/restore-title-images", async c => {
   const input=z.object({expectedRevision:z.number().int().positive()}).strict().parse(await c.req.json()),repo=studioRepository(),id=c.req.param("id");
   const project=repo.get<StudioProject>("project",id),previous=project && repo.version<StudioProject>("project",id,project.revision-1),layout=repo.get<any>("composition",id);
   if(!project||project.revision!==input.expectedRevision||!previous||!layout||!layout.data.stale||layout.data.contentRevision!==previous.revision)throw new StudioError("VERSION_CONFLICT","作品或图片状态已变化，请刷新后重试。",409);
-  const comparable=(value:StudioProject)=>({body:value.body,shortTitle:value.shortTitle??"",shortBody:value.shortBody??"",summary:value.summary??"",topics:value.topics??[],channel:value.channel,evidenceHash:value.evidenceHash??""});
-  if(project.data.title===previous.data.title||JSON.stringify(comparable(project.data))!==JSON.stringify(comparable(previous.data)))throw new StudioError("RESTORE_NOT_TITLE_ONLY","上次修改不只是标题，不能自动恢复图片。",422);
+  const comparable=(value:StudioProject)=>({body:value.body,shortBody:value.shortBody??"",summary:value.summary??"",topics:value.topics??[],channel:value.channel,evidenceHash:value.evidenceHash??""});
+  const titleChanged=project.data.title!==previous.data.title||(project.data.shortTitle??"")!==(previous.data.shortTitle??"");
+  if(!titleChanged||JSON.stringify(comparable(project.data))!==JSON.stringify(comparable(previous.data)))throw new StudioError("RESTORE_NOT_TITLE_ONLY","上次修改不只是标题，不能自动恢复图片。",422);
   if(repo.executionStatus("project",id)!=="idle")throw new StudioError("SESSION_BUSY","作品仍有任务运行，请完成后恢复图片。",409);
   const value=layout.data.value,ids=[...(value.richArticle??[]).map((x:{assetId:string})=>x.assetId),...(value.cards??[]),value.coverPortrait,value.coverLandscape,value.coverToutiao,value.coverToutiaoList].filter((x:unknown):x is string=>typeof x==="string");
   const assets=await Promise.all([...new Set<string>(ids)].map(assetId=>service().artifacts.inspect(assetId)));

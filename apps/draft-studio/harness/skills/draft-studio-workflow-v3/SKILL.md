@@ -23,6 +23,8 @@ description: Execute Draft Studio research, writing, review and media tasks with
 
 使用已有图片生成或修改时，media_prepare.images[].referenceAssetIds 填本作品素材 ID（可为历史图片），referenceImageIds 填当前会话上传图片 ID；旧单张 referenceImageId 保持兼容。宿主验证归属、hash 和尺寸后，在服务端将原始图片编码为 base64 data URL，通过图片编辑接口的 JSON 请求发送；模型不传路径、网址或手写 base64。多图顺序为作品素材在前、上传图在后，提示词按此顺序引用。
 
+头条文章封面和列表缩略图基于公众号宽幅封面生成。先读取 composition_read.coverLandscape，复用当前有效母图；没有时先单独生成或复用并绑定公众号封面，再单独 media_prepare 头条计划。仅选头条也允许生成这一必要前置素材。本轮重做公众号封面时等新图绑定后再做头条，不并行准备两者。宿主自动将当前公众号封面置于第一参考图，真实 base64 发送至 images/edits；保持元素、配色和标题统一，但按头条文章约839:654、列表3:2重新布局，留足安全区，不拉伸。跨比例适配用 preserveLayout=false；只有局部编辑已生成的同尺寸头条原图时可用 preserveLayout=true（该头条原图在前、公众号母图在后）。
+
 只改图片的一处文字或局部元素时，先 image_view 查看原图，再以原图为第一张参考图，传 preserveLayout=true，明确指定替换文字和需要保持的元素、配色及布局。保留原图画幅，避免重新构图或重新生成正文、其他封面和插图。生成后再次 image_view 对比原图核验；只报告实际观察到的结果，生成式编辑不能承诺逐像素完全一致。媒体审校按 media_inspect 原有配置单独执行。
 
 错误先按 code/issues/nextAction 修正。版本冲突重读受影响对象；缺配置换 query 不会修复；同阶段同对象同根因连续两轮无进展停止该路径，继续可独立完成的部分并说明阻塞。格式补交仅一次且沿用会话和阶段时限，不重做已完成检查。

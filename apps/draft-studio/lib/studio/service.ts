@@ -1,4 +1,5 @@
-import { imageReferenceShape, resolveImageInputs, imageViewConnection } from "./image-input";
+import { seriesContentInstructions } from './series-content-policy';
+import { toutiaoCoverReferences, imageReferenceShape, resolveImageInputs, imageViewConnection } from "./image-input";
 import { viewImages } from "./image-view";
 import { diagramSchema, saveDiagram } from "./diagram";
 import { knowledgeEntries, knowledgeEntry } from "./entries";
@@ -36,7 +37,7 @@ import { StudioGraph } from "./graph";
 import { StudioMedia, type ImageInput, type VoiceInput } from "./media";
 import { generationSchema, generationIntent, defaultOutputs, type GenerationSelection } from "./generation";
 import { summarySchema, shortBodySchema, shortBodyCount, topicsSchema, normalizeTopics, generationInstructions } from "./generation";
-import { compositionSchema, validateComposition, currentComposition, missingCompositionOutputs, type Composition, type SavedComposition } from "./composition";
+import { compositionSchema, validateComposition, currentComposition, missingCompositionOutputs, requireArticleSectionHeading, type Composition, type SavedComposition } from "./composition";
 import { bindTaskPrompt, type TaskPrompt } from "./task-prompt";
 import { StudioVideo, videoExecutionSchema, type VideoInput } from "./video";
 import JSZip from "jszip";
@@ -68,7 +69,7 @@ import { validateSceneCode, videoRuntimeInstructions } from './video-contract';
 import {validateStoryboard,storyboardSchema,videoDirectionInstructions,type Storyboard} from './video-storyboard';
 import { dependencyHealth } from './health';
 import { workCheckpoint } from './work-checkpoint';
-import { textModelLimits } from './text-models';
+import { knownTextModelLimits } from './text-models';
 import {cardInput,scriptInput,expandEvidence,completeCardEvidence} from './evidence-handles';
 import {installReviewerTools} from './reviewer-tools';
 import {StageArtifacts} from './stage-artifacts';
@@ -364,8 +365,10 @@ export class StudioService {
       return live;
     }
     const saved = this.repo.get<{ sessionId: string; revision: number; pressure: object }>('chat_context', conversation.id)?.data;
-    const config=this.repo.get<{providers:{chat:{model:string}}}>('session_config',conversation.id)?.data.providers.chat;
-    const limits=config?.model.startsWith('mimo-v2.6-')?textModelLimits(config.model):undefined;
+    const providers = this.repo.get<{ providers: { chat: { model: string }; reviewer?: { model: string }; inspection?: { model: string } } }>('session_config', conversation.id)?.data.providers;
+    const config = conversation.ownerId.startsWith('review:media:') || conversation.ownerId.startsWith('view:image:')
+      ? providers?.inspection : conversation.ownerId.startsWith('review:') ? providers?.reviewer ?? providers?.chat : providers?.chat;
+    const limits = config && knownTextModelLimits(config.model);
     return { ...(saved ?? { sessionId: conversation.sessionId, revision: 0 }),pressure:{...saved?.pressure,...(limits?{contextWindow:limits.contextWindow}:{})}, compacting: false };
   }
   private async initializeRuntime() {
@@ -391,7 +394,7 @@ export class StudioService {
             ctx.systemPrompt.context({ name: "series-plan", order: 15, required: true, interpolate: false, text: () => JSON.stringify(this.series.planningContext(conversation.ownerId)) });
           }
           if (conversation.ownerType === "project" && this.series.projectSnapshot(conversation.ownerId)) {
-            ctx.systemPrompt.section({ name: "series-continuity", order: 14, text: seriesInstructions });
+            ctx.systemPrompt.section({ name: "series-continuity", order: 14, text: () => seriesInstructions + seriesContentInstructions(this.series.projectSnapshot(conversation.ownerId)?.mode) });
             ctx.systemPrompt.context({ name: "series-episode", order: 15, required: true, interpolate: false, text: () => JSON.stringify(this.series.projectSnapshot(conversation.ownerId)) });
           }
           ctx.systemPrompt.context({name:'current-work-checkpoint',order:13,required:true,interpolate:false,text:()=>JSON.stringify(workCheckpoint(this.repo,conversation)??{})});
@@ -404,7 +407,7 @@ export class StudioService {
           if (conversation.ownerType === "project") ctx.systemPrompt.section({ name: "draft-first-review-policy", order: 20, text: `先保存初版，再进行文字审校；初审不足90分或存在实质问题时集中修订一次并复审。第二轮仍未达标立即停止本次生成和审校，保留当前成果与问题；不要继续提交媒体。90分及以上且没有必须修复问题才进入后续素材制作。审校未完成不能通过。当前媒体审校配置：${JSON.stringify(reviewPolicy(this.repo))}。` });
           if (conversation.ownerType === "project") ctx.systemPrompt.section({ name: "publishing-topics", order: 5, text: "完整创作默认生成3—5个相关发布话题，用article_save.topics数组保存，不带#，不混入正文或口播，不编造热搜或趋势。只生成话题时复用标题和正文，不生成媒体。先保存话题并随文字审校，再制作媒体。" });
           if (conversation.ownerType === 'project' && !conversation.ownerId.startsWith('review:')) ctx.systemPrompt.section({name:'production-critical-path',order:21,text:'本轮执行顺序：先一次保存全部所选文字字段并保存初版，完成必要文字审校及实质修复，再以最终正文版本并行保存视觉规格和口播；最后提交媒体。制作媒体期间不再为文风、可选润色或补充话题重写正文，不因媒体失败改正文来重置任务。正文没变化时直接复用。必须修正事实错误或用户新要求时，先停止旧版本未提交的任务，再修改，只恢复受影响的素材。网络下载失败且已有remoteId/checkpoint时job_retry原任务，不换key重新合成。模型已收到的真实Job ID应直接使用，不重读全部历史、不逐张轮询。无指定数量时贴图3—5张、正文插图1—2张，每张有独立解释价值；只有用户指定或内容确有需要才增加，不重复生成同构封面。小于两分钟视频按完整语义段落组织3—6幕，不按每句话拆幕；各幕语音并行提交，横竖版共享口播。'});
-          if (conversation.ownerType === "project" && !conversation.ownerId.startsWith("review:")) ctx.systemPrompt.section({ name: "unified-composition", order: 4, text: "所谓普通人视角，是用清楚、自然的语言和具体可信的场景、问题、利益关系或选择解释复杂变化，让不同背景的读者理解并产生共鸣；不是在标题或正文套用“对普通人来说”等标签式句式，也不要求每篇都硬接日常生活。根据题材保留前沿技术、商业机制、行业人士和专业深度，必要术语解释清楚；尊重读者，不虚构处境或强行煽情。根据题材选择有意义的具体问题、真实困惑或矛盾，解释机制和更广泛的意义，提供有用的判断或启发。避免术语堆砌、夸张和制造焦虑；情绪表达与事实均须有依据。创作时实际加载 draft-studio-composition。它是当前统一内容契约，旧技能中的切换渠道正文指示已移除。作品的内容类型与渠道分离。用article_save保存title/shortTitle/summary/shortBody/body，shortBody为约900字且少于1000字的小红书独立正文，不能截断body代替，用composition_read/composition_save读写图文插图位置、贴图顺序、横竖封面和横竖视频。渠道只用于预览，新创作不逐渠道切换channel_select或重写。先完成所选文字再生成媒体，复用同题证据和未变化的口播。图文包含统一正文、段落插图与横版封面，公众号和头条复用正文与插图；公众号封面绑定coverLandscape，头条文章封面按约839:654单独生成并绑定coverToutiao；头条列表3:2缩略图按需绑定coverToutiaoList，不把缺少插图或封面的图文标为完成。横竖视频需在scene_save.value.orientation及 video_render_submit.spec.orientation明确一致，不能用ZIP代替成片。预览不等于审校通过。" });
+          if (conversation.ownerType === "project" && !conversation.ownerId.startsWith("review:")) ctx.systemPrompt.section({ name: "unified-composition", order: 4, text: "所谓普通人视角，是用清楚、自然的语言和具体可信的场景、问题、利益关系或选择解释复杂变化，让不同背景的读者理解并产生共鸣；不是在标题或正文套用“对普通人来说”等标签式句式，也不要求每篇都硬接日常生活。根据题材保留前沿技术、商业机制、行业人士和专业深度，必要术语解释清楚；尊重读者，不虚构处境或强行煽情。根据题材选择有意义的具体问题、真实困惑或矛盾，解释机制和更广泛的意义，提供有用的判断或启发。避免术语堆砌、夸张和制造焦虑；情绪表达与事实均须有依据。创作时实际加载 draft-studio-composition。它是当前统一内容契约，旧技能中的切换渠道正文指示已移除。作品的内容类型与渠道分离。用article_save保存title/shortTitle/summary/shortBody/body，shortBody为约900字且少于1000字的小红书独立正文，不能截断body代替，用composition_read/composition_save读写图文插图位置、贴图顺序、横竖封面和横竖视频。渠道只用于预览，新创作不逐渠道切换channel_select或重写。先完成所选文字再生成媒体，复用同题证据和未变化的口播。图文包含统一正文、段落插图与横版封面，公众号和头条复用正文与插图；公众号封面绑定coverLandscape，头条文章封面以当前有效公众号封面为参考图、按约839:654重新布局并绑定coverToutiao；头条列表3:2缩略图也参考公众号封面后按需绑定coverToutiaoList，不把缺少插图或封面的图文标为完成。横竖视频需在scene_save.value.orientation及 video_render_submit.spec.orientation明确一致，不能用ZIP代替成片。预览不等于审校通过。" });
           if (conversation.ownerType === 'project') ctx.systemPrompt.section({ name: 'video-runtime-contract', order: 5, text: videoDirectionInstructions+'\n复杂动画路径：'+videoRuntimeInstructions });
         if (conversation.ownerType === "research" && this.repo.get("research", conversation.ownerId) && !this.repo.get("series_planning", conversation.ownerId) && !this.repo.get("source_recognition", conversation.ownerId) && this.repo.get("research", conversation.ownerId)?.data.purpose !== "entity-profile" && this.repo.get("research", conversation.ownerId)?.data.purpose !== "knowledge-build" && !String(this.repo.get("research", conversation.ownerId)?.data.title).startsWith("知识条目补全：")) ctx.systemPrompt.section({ name: "research-efficiency", order: 3, text: this.repo.get("hotspot_run", conversation.ownerId) ? "当前为热点嗅探，只发现热点、筛选公开全文入库，不进行选题审校。先加载draft-studio-creator，调用hotspot_status恢复；hotspot_boards后hotspot_topics_save，再web_search/web_read与hotspot_article_save。普通选择自主完成。每题最多3篇有用文章，保留拒绝与不足原因，以10分钟内完成为目标，8分钟收尾、30分钟硬截止，最后research_finish。" : `${researchSceneInstructions}
 ${researchEfficiency}
@@ -732,7 +735,7 @@ ${researchEfficiency}
         }
         for (const section of this.repo.scan("scene_variant",{projectId:id})) if (!section.data.stale && section.data.contentRevision === old.revision) this.repo.put("scene_variant",section.id,{...section.data,contentRevision:project.revision,contentHash:project.data.contentHash},section.revision);
         for (const asset of this.repo.scan("asset",{ownerType:"project",ownerId:id,stale:false})) if (asset.data.sourceRevision === old.revision && !String(asset.data.role).startsWith("stage_") && !["article_delivery","short_body_delivery","summary_delivery","delivery_bundle","delivery_manifest"].includes(String(asset.data.role))) this.repo.put("asset",asset.id,{...asset.data,sourceRevision:project.revision},asset.revision);
-      } else if (old.data.body === body && (old.data.shortBody ?? "") === briefBody && (old.data.summary ?? "") === abstract && (old.data.shortTitle ?? "") === short && JSON.stringify(old.data.topics ?? []) === JSON.stringify(tags)) {
+      } else if (old.data.body === body && (old.data.shortBody ?? "") === briefBody && (old.data.summary ?? "") === abstract && JSON.stringify(old.data.topics ?? []) === JSON.stringify(tags)) {
         // A title edit must not erase existing pictures or paragraph placement.
         // Keep the files visible while marking their embedded title for review;
         // creative/review/visual contracts still require renewal.
@@ -811,6 +814,7 @@ ${researchEfficiency}
     return this.repo.once(`composition:${id}`, idempotencyKey, digest({ patch, expectedRevision, expectedContentRevision }), () => {
       const current = this.composition(id), old = current.layout;
       if (current.contentRevision !== expectedContentRevision) throw new StudioError("VERSION_CONFLICT", "正文已更新，请重新读取后安排素材。", 409);
+      if (patch.richArticle?.length) requireArticleSectionHeading(current.body);
       const retained = currentComposition(this.repo, id, expectedContentRevision, current.body, old?.data.value ?? {});
       const value: Composition = { ...retained, ...patch, ...(patch.videos ? { videos: { ...retained.videos, ...patch.videos } } : {}) };
       validateComposition(this.repo, id, expectedContentRevision, current.body, value);
@@ -1723,7 +1727,7 @@ ${researchEfficiency}
       project_read: tool("读取当前作品与证据摘要。系列作品自动返回目标、大纲、本期与历史摘要；seriesQuery 搜索全部历史交付，seriesOffset 翻页，seriesSequence 读某期正文，seriesCharacterOffset 续读。details=true读取完整区块。", { details: z.boolean().default(false), seriesQuery: z.string().max(300).default(""), seriesOffset: z.number().int().nonnegative().default(0), seriesSequence: z.number().int().positive().optional(), seriesCharacterOffset: z.number().int().nonnegative().default(0) }, true, async args => ({ owner: this.repo.get(conversation.ownerType, conversation.ownerId), conversation, seriesPlan: this.series.planningContext(conversation.ownerId), series: conversation.ownerType === "project" ? this.series.projectContext(conversation.ownerId, args.seriesQuery, args.seriesOffset, args.seriesSequence, args.seriesCharacterOffset) : undefined, researchBudget: this.research.status(conversation.ownerId), execution: this.researchClock.status(conversation.ownerId),
         ...(conversation.ownerType === "project" ? { measurements: { summaryCharacters: shortBodyCount(projectOnly().data.summary ?? ""), shortBodyCharacters: shortBodyCount(projectOnly().data.shortBody ?? ""), bodyCharacters: bodyCharacterCount(projectOnly().data.body), titleCharacters: bodyCharacterCount(projectOnly().data.title), counting: "Unicode code points excluding whitespace; title excluded from body" }, evidenceBundle: this.compactEvidence(projectOnly().data,args.details), composition: this.composition(conversation.ownerId).layout, sections: ["creative_brief", "visual_spec", "video_script", "scene"].map(kind => {const value=this.repo.get(kind,conversation.ownerId);return {kind,value:!value||args.details?value:{...value,data:{...value.data,...(value.data.sceneCode?{sceneCode:undefined,sceneCodeHash:digest(String(value.data.sceneCode)),guidance:"video_render_submit省略sceneCode复用代码；确需修改时project_read details=true"}:{})}}};}) } : {}) })),
       composition_read: tool("读取统一作品、排版及当前有效素材ID（availableAssets）；排版失败后先核对素材，不猜测ID。预览渠道不改变作品或会话。", {}, true, async () => ({ ...this.composition(projectOnly().id), availableAssets: this.repo.projectAssets(projectOnly().id, { scope: "current", limit: 50 }) })),
-      composition_save: tool("绑定实际生成的当前作品素材与正文位置；局部更新保留未指定字段。richArticle.afterParagraph以空行分段，从1开始。videos每方向必须同时指定成片和封面。", { value: compositionSchema, expectedRevision: revision, expectedContentRevision: revision, idempotencyKey: key }, false, async args => this.saveComposition(projectOnly().id, args.value, args.expectedRevision, args.expectedContentRevision, args.idempotencyKey)),
+      composition_save: tool("绑定实际生成的当前作品素材与正文位置；局部更新保留未指定字段。图文须有正文二级标题，richArticle.afterParagraph以空行分段，从1开始。videos每方向必须同时指定成片和封面。", { value: compositionSchema, expectedRevision: revision, expectedContentRevision: revision, idempotencyKey: key }, false, async args => this.saveComposition(projectOnly().id, args.value, args.expectedRevision, args.expectedContentRevision, args.idempotencyKey)),
       attachment_read: tool("只读当前会话明确上传的 UTF-8 文本附件，返回完整原文或按行分页。图片返回访问地址与附件ID，实际查看用 image_view 的 attachmentIds；二进制须使用对应解析能力。不得扫描磁盘。", { type: z.enum(["image", "file"]), attachmentId: z.string().regex(/^[a-f0-9]{64}$/), offset: z.number().int().min(0).default(0) }, true, async args => {
         const value = await this.readAttachment(conversation, args.type, args.attachmentId);
         const url = `${conversation.ownerType === "project" ? `/api/studio/projects/${conversation.ownerId}/conversations` : `/api/studio/research/runs/${conversation.ownerId}/conversation`}/attachments/${args.type}/${args.attachmentId}`;
@@ -1983,12 +1987,13 @@ ${researchEfficiency}
       image_generate_submit: tool("执行GPT Image提示词，返回Job。format用于贴图/插图/横竖封面的准确登记，按实际像素记录尺寸；生成不等于审校通过。", { prompt: z.string().min(10).max(32000), role: z.enum(["cover", "illustration"]), format: z.enum(["cards", "rich_article", "cover_portrait", "cover_landscape", "cover_toutiao", "cover_toutiao_list"]).optional(), ...imageReferenceShape, size: z.enum(["1024x1024", "1536x1024", "1024x1536"]), expectedRevision: revision, idempotencyKey: key }, false, async args => {
         const selected = generationScope();
         if (selected) {
-          const allowed = args.format && (selected.outputs.includes(args.format) || args.format === 'cover_landscape' && selected.outputs.includes('rich_article') || args.format === 'cover_portrait' && selected.outputs.includes('video_portrait') || args.format === 'cover_landscape' && selected.outputs.includes('video_landscape'));
+          const allowed = args.format && (selected.outputs.includes(args.format) || args.format === 'cover_landscape' && selected.outputs.includes('rich_article') || args.format === 'cover_portrait' && selected.outputs.includes('video_portrait') || args.format === 'cover_landscape' && selected.outputs.includes('video_landscape') || args.format === 'cover_landscape' && (selected.outputs.includes('cover_toutiao') || selected.outputs.includes('cover_toutiao_list')));
           if (!allowed) throw new StudioError('GENERATION_SCOPE_MISMATCH', '该图片不在本轮所选生成范围内；请核对所选内容，未提交图片任务。', 422);
         }
         if (args.format?.startsWith("cover_") && (args.role !== "cover" || args.size !== (args.format === "cover_portrait" ? "1024x1536" : "1536x1024"))) throw new StudioError("IMAGE_FORMAT", "封面的用途、角色与横竖尺寸必须一致。", 422);
         const project = projectOnly(); const card=this.requireEditorial(project.id); if(args.role==="cover"&&!card.surfacePromises.some(p=>p.surface==="cover"))throw new StudioError("TITLE_PROMISE_MISMATCH","封面生成前须在创作卡核对cover承诺。",422); if (project.revision !== args.expectedRevision) throw new StudioError("VERSION_CONFLICT", "作品已更新，请重新制定配图。");
-        const references = await resolveImageInputs(this.repo, this.artifacts, conversation, args);
+        const effectiveArgs = toutiaoCoverReferences(this.repo, project.id, project.revision, args.format, args);
+        const references = await resolveImageInputs(this.repo, this.artifacts, conversation, effectiveArgs);
         const referenceSources = references.map(image => image.source);
         const snapshot = await this.settings.bindSession(conversation.sessionId); if (!snapshot.image.apiKey) throw new StudioError("IMAGE_NOT_CONFIGURED", "尚未配置图片服务。", 503);
         const visual = this.repo.get("visual_spec", project.id);
@@ -2010,7 +2015,7 @@ ${researchEfficiency}
           }
           if(previous.data.submission&&previous.data.submission!=='not_submitted')throw new StudioError('IMAGE_EXISTING_ATTEMPT',`相同图片任务 ${previous.id} 已提交，请job_read/job_retry恢复，不能换key重复付费。`,409);
         }
-        return this.jobs.submit({ kind: "image_generate", ownerType: "project", ownerId: project.id, conversationId: conversation.id, input: { projectId: project.id, sessionId: conversation.sessionId, contentRevision: project.revision, visualRevision: visual?.revision, prompt: args.prompt, role: args.role, size: args.size, referenceSources, ...(args.referenceImageId ? { referenceImageId: args.referenceImageId } : {}), ...(args.referenceImageIds ? { referenceImageIds: args.referenceImageIds } : {}), ...(args.referenceAssetIds ? { referenceAssetIds: args.referenceAssetIds } : {}), ...(args.preserveLayout ? { preserveLayout: true } : {}), ...(args.format ? { format: args.format } : {}), ...(args.format?.startsWith("cover_") ? { previousCoverId: this.repo.get<SavedComposition>("composition", project.id)?.data.value[({cover_portrait:"coverPortrait",cover_landscape:"coverLandscape",cover_toutiao:"coverToutiao",cover_toutiao_list:"coverToutiaoList"} as const)[args.format as "cover_portrait" | "cover_landscape" | "cover_toutiao" | "cover_toutiao_list"]] ?? null } : {}) }, config: this.settings.describe(snapshot) }, args.idempotencyKey);
+        return this.jobs.submit({ kind: "image_generate", ownerType: "project", ownerId: project.id, conversationId: conversation.id, input: { projectId: project.id, sessionId: conversation.sessionId, contentRevision: project.revision, visualRevision: visual?.revision, prompt: args.prompt, role: args.role, size: args.size, referenceSources, ...(effectiveArgs.referenceImageId ? { referenceImageId: effectiveArgs.referenceImageId } : {}), ...(effectiveArgs.referenceImageIds ? { referenceImageIds: effectiveArgs.referenceImageIds } : {}), ...(effectiveArgs.referenceAssetIds ? { referenceAssetIds: effectiveArgs.referenceAssetIds } : {}), ...(effectiveArgs.preserveLayout ? { preserveLayout: true } : {}), ...(args.format ? { format: args.format } : {}), ...(args.format?.startsWith("cover_") ? { previousCoverId: this.repo.get<SavedComposition>("composition", project.id)?.data.value[({cover_portrait:"coverPortrait",cover_landscape:"coverLandscape",cover_toutiao:"coverToutiao",cover_toutiao_list:"coverToutiaoList"} as const)[args.format as "cover_portrait" | "cover_landscape" | "cover_toutiao" | "cover_toutiao_list"]] ?? null } : {}) }, config: this.settings.describe(snapshot) }, args.idempotencyKey);
       }),
       asset_list: tool("列出本作品素材的准确ID、类型、尺寸、内容版本及原始口播顺序。默认当前有效素材；scope=history查看失效旧素材，核对后可image_reuse。禁止猜测ID；支持分页。", { view: z.enum(["images", "video", "files"]).optional(), scope:z.enum(['current','history']).default('current'), offset: z.number().int().nonnegative().default(0) }, true, async args => this.repo.projectAssets(projectOnly().id, { scope: args.scope, view: args.view, offset: args.offset, limit: 50 })),
       asset_read: tool("检查当前项目已登记素材的字节完整性，返回访问链接；实际查看封面、贴图、插图用 image_view。文件存在不代表已实际看图或听音。", { assetId: key }, true, async args => {
@@ -2109,8 +2114,11 @@ ${researchEfficiency}
         return videoInspection(this.repo, this.artifacts, project.id, conversation.sessionId, (job.data.input as VideoInput).operationId);
       }),
       quality_review_submit: tool("提交独立 Harness 文本审校，真实加载完整双技能；修复由原会话执行。", { expectedRevision: revision, idempotencyKey: key }, false, async args => {
-        const project = projectOnly(), card = this.requireEditorial(project.id); if (project.revision !== args.expectedRevision) throw new StudioError("VERSION_CONFLICT", "作品已经更新。");
-        if (generationScope()?.outputs.some(output => output.startsWith("cover_") || output.startsWith("video_") || output === "rich_article") && !card.surfacePromises.some(promise => promise.surface === "cover")) throw new StudioError("TITLE_PROMISE_MISMATCH", "本轮选择了封面或含封面的图文/视频，请先在创作卡核对封面承诺，再提交文本审校；审校后新增或改动创作卡会使报告过期。无需先生成图片。", 422);
+        const project = projectOnly(), outputs = generationScope()?.outputs;
+        if (project.revision !== args.expectedRevision) throw new StudioError("VERSION_CONFLICT", "作品已经更新。");
+        if (outputs?.includes("rich_article")) requireArticleSectionHeading(project.data.body);
+        const card = this.requireEditorial(project.id);
+        if (outputs?.some(output => output.startsWith("cover_") || output.startsWith("video_") || output === "rich_article") && !card.surfacePromises.some(promise => promise.surface === "cover")) throw new StudioError("TITLE_PROMISE_MISMATCH", "本轮选择了封面或含封面的图文/视频，请先在创作卡核对封面承诺，再提交文本审校；审校后新增或改动创作卡会使报告过期。无需先生成图片。", 422);
         const initialEdition = await this.saveDraft(project.id, project.revision, `before-review:${project.revision}`);
         const requirements = (this.repo.db.prepare("SELECT id,data FROM studio_records WHERE kind='intent' AND json_extract(data,'$.conversation.sessionId')=? AND coalesce(json_extract(data,'$.source'),'user')='user' ORDER BY created_at,id").all(conversation.sessionId) as { id: string; data: string }[]).map(row => ({ intentId: row.id, text: (JSON.parse(row.data) as Intent).text }));
         const length = explicitLengthRequirement(requirements), count = bodyCharacterCount(project.data.body);

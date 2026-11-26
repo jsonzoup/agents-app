@@ -15,6 +15,36 @@ export const imageReferenceShape = {
 export type ImageReferences = { referenceAssetIds?: string[]; referenceImageIds?: string[]; referenceImageId?: string; preserveLayout?: boolean };
 export type ImageSource = { type: "asset" | "attachment"; id: string; sha256: string };
 
+/** Find the current public-account landscape cover used as the visual master
+ * for a Toutiao cover. This only reads durable composition and asset metadata
+ * before a paid media plan is frozen. */
+export function currentWechatCoverReference(repo: StudioRepository, projectId: string, contentRevision: number) {
+  const composition = repo.get<{ contentRevision?: number; stale?: boolean; value?: { coverLandscape?: string } }>("composition", projectId);
+  const assetId = composition?.data.contentRevision === contentRevision && !composition.data.stale ? composition.data.value?.coverLandscape : undefined;
+  if (!assetId) return undefined;
+  const asset = repo.get<StudioAsset>("asset", assetId)?.data;
+  if (!asset || asset.ownerType !== "project" || asset.ownerId !== projectId || asset.stale || asset.sourceRevision !== contentRevision || asset.role !== "cover" || !asset.mime.startsWith("image/") || !asset.width || !asset.height) return undefined;
+  const ratio = asset.width / asset.height;
+  if (Math.abs(ratio / 2.35 - 1) > 0.025) return undefined;
+  return assetId;
+}
+
+export function toutiaoCoverReferences<T extends ImageReferences>(repo: StudioRepository, projectId: string, revision: number, format: string | undefined, input: T): T {
+  if (format !== 'cover_toutiao' && format !== 'cover_toutiao_list') return input;
+  const reference = currentWechatCoverReference(repo, projectId, revision);
+  if (!reference) throw new StudioError('TOUTIAO_BASE_COVER_REQUIRED', '头条封面须参考当前有效的公众号宽幅封面。先生成或复用并绑定 coverLandscape，再单独 media_prepare 头条封面；不要与尚未完成的公众号封面并行提交。', 422);
+  // Local edits of an existing Toutiao image may retain that image's layout;
+  // adapting the wide master itself must instead reflow to the target ratio.
+  if (input.preserveLayout) {
+    const original = input.referenceAssetIds?.[0], asset = original && repo.get<StudioAsset>('asset', original)?.data;
+    const ratio = format === 'cover_toutiao' ? 839 / 654 : 1.5;
+    if (!asset || asset.ownerId !== projectId || asset.ownerType !== 'project' || !asset.width || !asset.height || Math.abs(asset.width / asset.height / ratio - 1) > 0.025)
+      throw new StudioError('TOUTIAO_REFLOW_REQUIRED', '公众号宽幅转头条必须重新排版，请省略 preserveLayout 或设为 false；仅局部编辑同尺寸头条原图时可保留布局。', 422);
+    return { ...input, referenceAssetIds: [...new Set([original!, reference, ...(input.referenceAssetIds ?? [])])] };
+  }
+  return { ...input, referenceAssetIds: [reference, ...(input.referenceAssetIds ?? []).filter(id => id !== reference)] };
+}
+
 /** Resolve registered IDs only. Never accept a path/URL or expose base64 in a tool result. */
 export async function resolveImageInputs(repo: StudioRepository, artifacts: StudioArtifacts, conversation: Conversation, input: ImageReferences) {
   const requested = [

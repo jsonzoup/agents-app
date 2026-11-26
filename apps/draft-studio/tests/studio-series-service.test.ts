@@ -23,11 +23,15 @@ test("series enters the normal creation pipeline with frozen scope, context and 
     assert.match(intent.data.text, /生活例子/);
     assert.match(intent.data.task.instructions, /系列的一期独立研究与创作/);
     assert.equal(JSON.parse(intent.data.task.context).goal, "每天掌握一个 AI 概念");
+    assert.equal(JSON.parse(intent.data.task.context).historyPurpose, "deduplication_only");
+    assert.match(JSON.parse(intent.data.task.context).contentInstructions, /每篇作品必须独立成篇/);
     assert.deepEqual(repo.get<any>("generation_request", intent.id)?.data.selection.outputs, selection.outputs);
     assert.equal(repo.get<any>("execution_budget", chat.id)?.data.status, "active");
     assert.equal(repo.list("research").total, 0);
     const tools = service.tools(chat), result = await tools.project_read.execute({}, new AbortController().signal) as any;
     assert.equal(result.series.sequence, 1); assert.equal(result.series.title, "每天理解 AI");
+    assert.equal(result.series.historyPurpose, "deduplication_only");
+    assert.match(result.series.contentInstructions, /不得引用本系列其他期内容/);
     repo.put("intent", intent.id, { ...intent.data, state: "accepted" }, intent.revision);
     service.series.reconcile("s");
     assert.equal(repo.get<SeriesEpisode>("series_episode", episode.id)?.data.status, "failed");
@@ -61,6 +65,8 @@ test("series review freezes approved context in both reviewer input and review h
     assert.deepEqual(first.data.series, frozen);
     assert.deepEqual(JSON.parse(captured[0].context.slice(captured[0].context.indexOf("冻结项目与证据：") + "冻结项目与证据：".length)).series, frozen);
     assert.match(captured[0].instructions, /前后承接/);
+    assert.match(captured[0].instructions, /mode=ongoing.*历史与 history.memory 仅用于内部去重/);
+    assert.match(captured[0].instructions, /存在这些情况列为用户要求未兑现/);
     assert.match(captured[0].instructions, /不能宣称图中箭头/);
     const original = service.series.projectSnapshot.bind(service.series);
     service.series.projectSnapshot = () => ({ ...frozen, readerFeedback: "审校应检测上下文变化" });

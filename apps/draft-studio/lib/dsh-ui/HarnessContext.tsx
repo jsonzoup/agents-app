@@ -3,18 +3,16 @@ import React, { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useAnchoredPosition, useDismissOnOutsidePointer } from "@deepseek-ai/dsh-client-ui-primitives";
 import { contextOccupancy } from "./vendor/packages/client/ui-conversation/src/client/context-occupancy.js";
+import { automaticCompactionRatio } from "../studio/compaction-policy";
 import css from "./HarnessContext.module.css";
 
 export type ContextPressure = { projectedTokens?: number; pressureTokens?: number; contextWindow?: number };
 
-/** Placement/action adapter for DSH's ContextMeter, which has no compact-action seat.
- * Reuses its occupancy calculation and popover primitives. Source (MIT):
- * vendor/packages/client/ui-conversation/src/client/skeleton/ContextMeter.js.
- */
-export default function HarnessContext({ pressure, onCompact, running = false, compacting = false, refreshError = "" }: { pressure?: ContextPressure; onCompact: () => Promise<void>; running?: boolean; compacting?: boolean; refreshError?: string }) {
+/** Displays the measured context and the status of automatic compaction. */
+export default function HarnessContext({ pressure, compacting = false, refreshError = "" }: { pressure?: ContextPressure; compacting?: boolean; refreshError?: string }) {
   const measured = pressure && Number.isFinite(pressure.projectedTokens ?? pressure.pressureTokens) && Number(pressure.contextWindow) > 0;
   const context = measured ? contextOccupancy(pressure) : null;
-  const [open, setOpen] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState("");
+  const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLSpanElement>(null), panelRef = useRef<HTMLDivElement>(null);
   const id = useId();
   const position = useAnchoredPosition({ open, anchorRef: rootRef, panelRef, side: "top", gap: 10, margin: 12 });
@@ -25,11 +23,7 @@ export default function HarnessContext({ pressure, onCompact, running = false, c
     document.addEventListener("keydown", escape);
     return () => document.removeEventListener("keydown", escape);
   }, [open]);
-  async function compact() {
-    setBusy(true); setError("");
-    try { await onCompact(); setOpen(false); } catch (cause) { setError((cause as Error).message); } finally { setBusy(false); }
-  }
-  const reading = context ? `${context.percent}%` : "";
+  const reading = context ? `${Math.floor(context.usedTokens / context.contextWindow * 100)}%` : "";
   const circumference = 2 * Math.PI * 13;
   return <span ref={rootRef} className={css.root}>
     <button type="button" className={css.trigger} aria-label={context ? `上下文占用 ${reading}` : "上下文占用未知"} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined} title="上下文占用与压缩" onClick={() => setOpen(value => !value)}>
@@ -40,10 +34,8 @@ export default function HarnessContext({ pressure, onCompact, running = false, c
       <div className={css.heading}><strong>上下文占用</strong><b>{context ? reading : "未知"}</b></div>
       <div className={css.bar}><span style={{ width: `${context?.percent ?? 0}%` }}/></div>
       <dl><div><dt>预计下次请求</dt><dd>{context ? `~${context.usedTokens.toLocaleString("zh-CN")} tokens` : "尚未获得度量"}</dd></div><div><dt>上下文工作窗口</dt><dd>{context ? `${context.contextWindow.toLocaleString("zh-CN")} tokens` : "未知"}</dd></div></dl>
-      <p>{compacting ? "正在压缩，完成后自动更新。" : "上下文占用达到85%时自动压缩；为输出预留空间时可能提前触发。压缩后保留目标、约束和工作进度，原始记录仍可查看。"}</p>
+      <p role={compacting ? "status" : undefined}>{compacting ? "正在自动压缩上下文，完成后更新占用。" : `上下文占用达到 ${automaticCompactionRatio * 100}% 时自动压缩。模型请求前和任务结束时都会检查，为输出预留空间时可能提前触发。`}</p>
       {refreshError && <p role="status">{refreshError}</p>}
-      <button type="button" className={css.compact} disabled={busy || running || compacting} onClick={() => void compact()}>{busy || compacting ? "正在压缩上下文…" : running ? "任务结束后可压缩" : "压缩当前上下文"}</button>
-      {error && <p role="alert">{error}</p>}
     </div>, document.body)}
   </span>;
 }

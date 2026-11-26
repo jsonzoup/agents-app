@@ -60,6 +60,46 @@ test("series schema accepts AI planning without a user outline and validates sav
   assert(!seriesSchema.safeParse({ ...value, generation: { ...value.generation, outputs: [] } }).success);
 });
 
+test("ongoing episodes keep deduplication search and reading while remaining independent, including legacy frozen snapshots", () => {
+  const f = fixture();
+  try {
+    f.seed("s", { ...value, mode: "ongoing", outline: [] });
+    const first = f.series.runNow("s", "first", false, start).episode;
+    f.deliver(first.data, "青色火车是用于解释注意力的独立案例。"); f.series.reconcile("s", start);
+    const second = f.series.startNext("s", "next", 2, start).episode;
+    const frozen = JSON.parse(second.data.context);
+    assert.equal(frozen.mode, "ongoing"); assert.equal(frozen.historyPurpose, "deduplication_only");
+    assert.match(frozen.contentInstructions, /每篇作品必须独立成篇/);
+    // Simulate an old ongoing snapshot carrying obsolete outline guidance.
+    delete frozen.contentInstructions; delete frozen.historyPurpose;
+    frozen.outline = [{ sequence: 1, chapter: "旧的大纲" }];
+    frozen.episodePlan = { bridge: "接着上一期" }; frozen.prerequisites = [{ chapter: "前一期" }];
+    const legacy = JSON.stringify(frozen);
+    f.repo.put("series_episode", second.id, { ...second.data, context: legacy }, second.revision);
+    const snapshot = f.series.projectSnapshot(second.data.projectId)!;
+    assert.deepEqual(snapshot.outline, []); assert.deepEqual(snapshot.prerequisites, []);
+    assert.equal(snapshot.episodePlan, undefined);
+    assert.match(snapshot.contentInstructions, /不得引用本系列其他期内容/);
+    assert.equal(f.series.projectReviewContext(second.data.projectId)?.historyPurpose, "deduplication_only");
+    const read = f.series.projectContext(second.data.projectId, "青色火车", 0, 1)!;
+    assert.equal(read.history.total, 1); assert.match(read.reading!.body, /独立案例/);
+    assert.equal(read.historyPurpose, "deduplication_only");
+    assert.equal(f.repo.get<SeriesEpisode>("series_episode", second.id)!.data.context, legacy, "reading must not rewrite frozen user data");
+  } finally { f.close(); }
+});
+
+test("outline episodes preserve chapter dependencies and continuity", () => {
+  const f = fixture();
+  try {
+    f.seed("s", value);
+    const first = f.series.runNow("s", "first", false, start).episode;
+    const snapshot = f.series.projectSnapshot(first.data.projectId)!;
+    assert.equal(snapshot.historyPurpose, "continuity_and_deduplication");
+    assert.equal(snapshot.outline[0].chapter, value.outline[0]);
+    assert.match(snapshot.contentInstructions, /按冻结大纲和本期策划/);
+  } finally { f.close(); }
+});
+
 test("AI plans first, human approval gates manual and scheduled work, revisions and scopes survive restart", () => {
   const f = fixture();
   try {

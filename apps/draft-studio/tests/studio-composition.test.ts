@@ -33,21 +33,42 @@ test("completion checks every selected format including real illustrations and b
   const content = { title: "标题", shortTitle: "", body: "正文" };
   expect(missingCompositionOutputs(["title", "short_title", "text", "rich_article", "cards", "video_portrait", "video_landscape"], content, { richArticle: [], cards: [], videos: { portrait: { assetId: "movie", coverAssetId: "cover" } } })).toEqual(["短标题", "图文", "贴图", "横版视频与封面"]);
   const illustrated = { richArticle: [{ afterParagraph: 1, assetId: "inline", caption: "解释" }] };
-  expect(missingCompositionOutputs(["rich_article"], content, illustrated)).toEqual(["图文"]);
-  expect(missingCompositionOutputs(["rich_article"], content, { ...illustrated, coverLandscape: "cover" })).toEqual([]);
+  const structured = { ...content, body: "## 机制怎么运转\n解释主要机制。" };
+  const layout = { ...illustrated, coverLandscape: "cover" };
+  expect(missingCompositionOutputs(["rich_article"], structured, illustrated)).toEqual(["图文"]);
+  expect(missingCompositionOutputs(["rich_article"], content, layout)).toEqual(["图文"]);
+  expect(missingCompositionOutputs(["rich_article"], { ...content, body: "```md\n## 示例\n```\n\n实际正文。" }, layout)).toEqual(["图文"]);
+  expect(missingCompositionOutputs(["rich_article"], structured, layout)).toEqual([]);
+  expect(missingCompositionOutputs(["text"], content)).toEqual([]);
   expect(generationInstructions({ channels: ["article"], outputs: ["rich_article"], instruction: "" })).toContain("检查现有横版封面实际像素比例");
+});
+
+test("rich article without section headings is blocked before review and illustration placement", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "draft-rich-headings-")), repo = new StudioRepository(path.join(home, "db.sqlite")), service = new StudioService(home, repo);
+  (service as any).executeIntent = async () => {};
+  try {
+    const { project, conversation } = service.createProject("标题", "article", "heading-fixture");
+    const article = service.saveArticle(project.id, "标题", "第一段。\n\n第二段。", project.revision);
+    service.requestGeneration(project.id, { channels: ["wechat"], outputs: ["rich_article"], instruction: "" }, article.revision, "generate-rich");
+    await expect(service.tools(conversation).quality_review_submit.execute({ expectedRevision: article.revision, idempotencyKey: "review" }, new AbortController().signal)).rejects.toThrow("图文正文需要用 Markdown 二级标题");
+    expect(repo.list("job").total).toBe(0);
+    expect(() => service.saveComposition(project.id, { richArticle: [{ afterParagraph: 1, assetId: "inline", caption: "" }] }, 0, article.revision, "layout")).toThrow("图文正文需要用 Markdown 二级标题");
+  } finally { await service.close(); repo.close(); await rm(home, { recursive: true, force: true }); }
 });
 
 test("editing only the title preserves image bindings and marks old cover text for review", async () => {
   const home=await mkdtemp(path.join(tmpdir(),"title-images-")),repo=new StudioRepository(path.join(home,"db.sqlite")),service=new StudioService(home,repo);
   try {
-    const {project}=service.createProject("旧标题","article","new"), article=service.saveArticle(project.id,"旧标题","第一段。\n\n第二段。",project.revision);
+    const {project}=service.createProject("旧标题","article","new"), article=service.saveArticle(project.id,"旧标题","第一段。\n\n## 解释机制\n第二段。",project.revision);
     for(const [id,role] of [["cover","cover"],["inline","illustration"]]) repo.put("asset",id!,{ownerType:"project",ownerId:project.id,sourceRevision:article.revision,stale:false,mime:"image/png",role,width:1536,height:1024},0);
     service.saveComposition(project.id,{coverLandscape:"cover",richArticle:[{assetId:"inline",afterParagraph:1,caption:"说明"}]},0,article.revision,"layout");
-    const next=service.saveArticle(project.id,"新标题",article.data.body,article.revision);
+    const next=service.saveArticle(project.id,"新标题",article.data.body,article.revision,"user","新短标题");
     const view=service.composition(project.id);expect(view.layout?.data.stale).toBe(false);expect(view.layout?.data.value.coverLandscape).toBe("cover");expect(view.layout?.data.value.richArticle?.[0]?.assetId).toBe("inline");
     expect(repo.get<any>("asset","cover")?.data).toMatchObject({stale:false,sourceRevision:next.revision,titleNeedsReview:true});expect(view.coverTitleNeedsReview).toBe(true);
-    const changed=service.saveArticle(project.id,"新标题","正文有实质修改。",next.revision);expect(service.composition(project.id).layout?.data.stale).toBe(true);expect(repo.get<any>("asset","inline")?.data.stale).toBe(true);expect(changed.revision).toBe(next.revision+1);
+    const shortOnly=service.saveArticle(project.id,"新标题",article.data.body,next.revision,"user","再改短标题");
+    expect(service.composition(project.id).layout?.data.value.richArticle).toEqual([{assetId:"inline",afterParagraph:1,caption:"说明"}]);
+    expect(repo.get<any>("asset","inline")?.data).toMatchObject({stale:false,sourceRevision:shortOnly.revision});
+    const changed=service.saveArticle(project.id,"新标题","正文有实质修改。",shortOnly.revision);expect(service.composition(project.id).layout?.data.stale).toBe(true);expect(repo.get<any>("asset","inline")?.data.stale).toBe(true);expect(changed.revision).toBe(shortOnly.revision+1);
   } finally {await service.close();repo.close();await rm(home,{recursive:true,force:true});}
 });
 
@@ -56,7 +77,7 @@ test("unified formats reuse evidence and one session; layout validates scope, ve
   (service as any).executeIntent = async () => {};
   try {
     const { project, conversation } = service.createProject("标题", "article", "new");
-    const article = service.saveArticle(project.id, "完整标题", "第一段。\n\n第二段。", project.revision, "user", "短标题");
+    const article = service.saveArticle(project.id, "完整标题", "第一段。\n\n## 解释机制\n第二段。", project.revision, "user", "短标题");
     const asset = (id: string, mime: string, role: string, width: number, height: number, ownerId = project.id) => repo.put("asset", id, { ownerType: "project", ownerId, sourceRevision: article.revision, stale: false, mime, role, width, height }, 0);
     asset("wide", "image/png", "cover", 1536, 1024); asset("tall", "image/png", "cover", 1024, 1536); asset("card", "image/png", "illustration", 1024, 1536); asset("movie", "video/mp4", "video", 1920, 1080); asset("foreign", "image/png", "illustration", 1024, 1536, "other");
     const layout = service.saveComposition(project.id, { richArticle: [{ afterParagraph: 1, assetId: "card", caption: "机制" }], cards: ["card"], coverLandscape: "wide", coverPortrait: "tall", videos: { landscape: { assetId: "movie", coverAssetId: "wide" } } }, 0, article.revision, "layout");

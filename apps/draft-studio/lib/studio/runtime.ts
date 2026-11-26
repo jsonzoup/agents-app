@@ -5,7 +5,7 @@ import type {} from "@deepseek-ai/dsh-session-persistence";
 import type { Agent, AgentHandle } from "@deepseek-ai/dsh-agent";
 import type { AskUserQuestionAnswer } from "@deepseek-ai/dsh-user-questions/types";
 import type { BasicCompactionConfig } from "@deepseek-ai/dsh-compaction-basic";
-import { automaticCompactionRatio, compactionRetryReady, hasWorkSinceCompaction } from './compaction-policy';
+import { compactionRetryReady, compactionThreshold, hasWorkSinceCompaction, projectedContextTokens } from './compaction-policy';
 import { defaultSystemPrompt, type PersonaBinding } from "./persona";
 import * as SkillFilesystem from "@deepseek-ai/dsh-skill-filesystem";
 import {workflowInstructions} from './workflow-tools';
@@ -444,8 +444,8 @@ export class StudioRuntime {
     try {return await this.ctx.compaction.compactNow(handle.agent, new AbortController().signal);}
     finally {if(ownBudget)budget.settle(conversation,'manual_compaction');}
   }
-  /** Native automatic compaction runs before steps. Also check the final idle
-   * boundary: a final answer/tool receipt can cross 85% without another step.
+  /** Also check the final idle boundary. A final answer or tool receipt can
+   * cross the threshold without another model request.
    * This never opens an unloaded chat or wakes its goal/creative work. */
   private scheduleIdleCompaction(conversation: Conversation, agent: Agent) {
     if (this.closed || this.options.compaction?.auto === false || this.idleCompactions.has(conversation.id)
@@ -461,10 +461,10 @@ export class StudioRuntime {
       const context = await this.measureContext(conversation, agent);
       const route = agent.session.requestHeader()?.config ?? agent.options;
       const policy = this.options.compaction?.modelPolicies?.find(p => p.provider === route.provider && p.model === route.model);
-      const threshold = policy?.thresholdRatio ?? this.options.compaction?.thresholdRatio ?? automaticCompactionRatio;
-      const tokens = Math.max(context.pressure.projectedTokens ?? context.pressure.pressureTokens ?? 0,
-        this.ctx.tokenMeter.measure(agent.session).totalTokens);
-      if (!context.pressure.contextWindow || tokens < context.pressure.contextWindow * threshold) return;
+      const { contextWindow, projectedTokens } = context.pressure;
+      if (!contextWindow || projectedTokens === undefined || projectedTokens < compactionThreshold(
+        contextWindow, route.maxTokens ?? 0, { ...this.options.compaction, ...policy },
+      )) return;
       // compactNow reserves the native maintenance admission synchronously and
       // rejects a racing user input. Its signal is cancelled by agent disposal.
       this.maintenanceSessions.add(conversation.sessionId);
@@ -547,8 +547,9 @@ export class StudioRuntime {
     // attach a newer revision to an older projection during an active step.
     const measurement = this.ctx.tokenMeter.measure(agent.session);
     const pressure = this.ctx.sessionProjections.snapshot(agent.session).values.contextPressure;
+    const projectedTokens = config ? projectedContextTokens(measurement.totalTokens, pressure) : pressure?.projectedTokens;
     return { sessionId: conversation.sessionId, revision: measurement.logRevision,
-      pressure: { ...pressure, ...(capacity !== undefined ? { contextWindow: capacity } : {}) },
+      pressure: { ...pressure, ...(projectedTokens !== undefined ? { projectedTokens } : {}), ...(capacity !== undefined ? { contextWindow: capacity } : {}) },
       compacting: this.compactingSessions.has(conversation.sessionId) };
   }
   release(conversation: Conversation): Promise<void> {

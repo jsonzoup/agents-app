@@ -1,5 +1,5 @@
 import sharp from "sharp";
-import { resolveImageInputs, type ImageReferences, type ImageSource } from "./image-input";
+import { toutiaoCoverReferences, resolveImageInputs, type ImageReferences, type ImageSource } from "./image-input";
 import { StudioError, StudioRepository, type StudioJob } from "./repository";
 import { StudioArtifacts } from "./artifacts";
 import { StudioSettings } from "./settings";
@@ -142,6 +142,8 @@ export class StudioMedia {
       }
     };
     if (!remoteId) {
+      const effective = toutiaoCoverReferences(this.repo, input.projectId, input.contentRevision, input.format, input);
+      if (digest(effective.referenceAssetIds ?? []) !== digest(input.referenceAssetIds ?? [])) throw new StudioError('IMAGE_REFERENCE_CHANGED', '头条计划缺少当前公众号封面，请重新 media_prepare；未提交生成。', 409);
       const row = this.repo.db.prepare("SELECT id FROM studio_conversations WHERE session_id=? AND owner_type='project' AND owner_id=?").get(input.sessionId, input.projectId) as {id:string}|undefined;
       const hasReferences = Boolean(input.referenceImageId || input.referenceImageIds?.length || input.referenceAssetIds?.length);
       if (hasReferences && !row) throw new StudioError('BAD_SESSION', '参考图缺少当前作品会话。', 422);
@@ -150,7 +152,11 @@ export class StudioMedia {
       if (input.preserveLayout && !references.length) throw new StudioError('IMAGE_REFERENCE_REQUIRED', '局部编辑必须提供原图。', 422);
       const prompt = input.preserveLayout ? `${input.prompt}\n\n第一张参考图是原图。严格保留原图的主体、元素、配色、字体风格、相对位置、边距和布局，仅修改用户明确指定的内容；不要新增、删除或移动其他元素，不重新设计。保持原画幅比例。` : input.format === "cover_toutiao" ? `${input.prompt}
 
-头条文章封面最终将从画面中央裁为约 839:654（宽高比约 1.28:1）。请将完整主体与文字放在原图中央，左右保留足够裁切余量，文字和主体不要贴近最终画面边缘。` : input.format === "cover_landscape" ? `${input.prompt}
+第一张参考图是当前公众号宽幅封面。以它作为同一作品的视觉母版：保持主题、标题层级、背景、配色、主体元素、图形隐喻和品牌识别统一；为头条约 839:654 的版面重新排布和适度缩放，不能拉伸变形，也不能直接从上下或左右硬裁掉文字和主体。
+
+头条文章封面最终将从画面中央裁为约 839:654（宽高比约 1.28:1）。请将完整主体与文字放在原图中央，左右保留足够裁切余量，文字和主体不要贴近最终画面边缘。` : input.format === "cover_toutiao_list" ? `${input.prompt}
+
+第一张参考图是当前公众号宽幅封面。保持同一作品的主题、标题层级、背景、配色和主体元素统一；为头条列表约 3:2 版面重新排布，不能拉伸变形，也不能硬裁掉文字和主体。` : input.format === "cover_landscape" ? `${input.prompt}
 
 最终封面将从画面中央裁切为约 2.35:1 的宽幅。请在原始画面中央 40% 高度内完整放置所有文字、标志和主体，文字上下左右均留出充足空白；禁止在上下边缘放置文字、横幅或重要内容。裁切后的文字也不能紧贴边缘。` : input.prompt;
       const target = new URL(endpoint);
@@ -188,7 +194,7 @@ export class StudioMedia {
     let metadata: sharp.Metadata;
     try { metadata = await image.metadata(); } catch { throw new StudioError('INVALID_IMAGE', '图片服务结果无法解码为有效图片，远端结果已保留，不能当作生成成功。',422); }
     if (!metadata.width || !metadata.height) throw new StudioError("INVALID_IMAGE", "图片没有有效尺寸。", 422);
-    const ratio = input.preserveLayout ? undefined : input.format === "cover_landscape" ? 2.35 : input.format === "cover_toutiao" ? 839 / 654 : undefined;
+    const ratio = input.preserveLayout ? undefined : input.format === "cover_landscape" ? 2.35 : input.format === "cover_toutiao" ? 839 / 654 : input.format === "cover_toutiao_list" ? 1.5 : undefined;
     let layoutOriginal: { width: number; height: number } | undefined;
     if (input.preserveLayout) {
       const row = this.repo.db.prepare('SELECT id FROM studio_conversations WHERE session_id=?').get(input.sessionId) as {id:string}|undefined;

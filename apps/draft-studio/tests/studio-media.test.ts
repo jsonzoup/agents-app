@@ -13,6 +13,7 @@ import { StudioMedia } from "../lib/studio/media";
 import { StudioService } from "../lib/studio/service";
 import { StudioVideo } from "../lib/studio/video";
 import { digest } from "../lib/studio/domain";
+import { resolveImageInputs } from "../lib/studio/image-input";
 
 test('voice download checkpoint saves across content revisions without another paid synthesis or artifact collision',async()=>{
  const home=await mkdtemp(path.join(tmpdir(),'studio-voice-revision-')),repo=new StudioRepository(path.join(home,'db.sqlite'));
@@ -189,13 +190,17 @@ test("landscape cover is saved as a wide account-feed crop without changing othe
   await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
   try {
     const settings=new StudioSettings(home), assets=new StudioArtifacts(home,repo), media=new StudioMedia(repo,assets,settings);
-    await settings.save({image:{apiKey:"fixture",model:"gpt-image-2",url:`http://127.0.0.1:${(server.address() as {port:number}).port}`}});
+    await settings.save({image:{apiKey:"fixture",model:"gpt-image-2",url:`http://127.0.0.1:${(server.address() as {port:number}).port}/v1/images/generations`}});
     repo.put("project","p",{title:"fixture"},0);
     const result=await media.image({projectId:"p",sessionId:"draft-cover-ratio",contentRevision:1,prompt:"为文章绘制宽幅封面",role:"cover",format:"cover_landscape",size:"1536x1024"},{signal:new AbortController().signal,submitting:()=>{},checkpoint:()=>{}});
     const meta=await sharp((await assets.read(result.assetId)).bytes).metadata();
     expect(meta.width).toBe(600);expect(meta.height).toBe(255);expect(prompt).toContain("中央");
+    const conversation=repo.conversation('project','p');
+    repo.put('composition','p',{contentRevision:1,stale:false,value:{coverLandscape:result.assetId}},0);
+    const refs={referenceAssetIds:[result.assetId]};
+    const referenceSources=(await resolveImageInputs(repo,assets,conversation,refs)).map(image=>image.source);
     for (const [format,width,height] of [["cover_toutiao",513,400],["cover_toutiao_list",600,400]] as const) {
-      const next=await media.image({projectId:"p",sessionId:`draft-${format.replaceAll("_","-")}`,contentRevision:1,prompt:"为文章绘制封面",role:"cover",format,size:"1536x1024"},{signal:new AbortController().signal,submitting:()=>{},checkpoint:()=>{}});
+      const next=await media.image({projectId:"p",sessionId:conversation.sessionId,contentRevision:1,prompt:"为文章绘制封面",role:"cover",format,size:"1536x1024",...refs,referenceSources},{signal:new AbortController().signal,submitting:()=>{},checkpoint:()=>{}});
       const actual=await sharp((await assets.read(next.assetId)).bytes).metadata();expect(actual.width).toBe(width);expect(actual.height).toBe(height); if (format === "cover_toutiao") expect(prompt).toContain("839:654");
     }
   } finally {await new Promise<void>(resolve=>server.close(()=>resolve()));repo.close();await rm(home,{recursive:true,force:true});}

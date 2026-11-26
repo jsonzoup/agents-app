@@ -59,19 +59,24 @@ test('native transient blocks settle atomically and context remains unknown unti
   model.update([...events,...history().slice(5)]);snapshot=model.source.getSnapshot();
   expect(snapshot.order.map((key:string)=>snapshot.nodes.get(key)).filter((node:any)=>node.kind==='assistant-step')).toHaveLength(1);await model.dispose();
   const {default:HarnessContext}=await import('../lib/dsh-ui/HarnessContext');
-  const view=render(<HarnessContext onCompact={async()=>{}}/>);
+  const view=render(<HarnessContext/>);
   expect(view.getByRole('button',{name:'上下文占用未知'}).textContent).toBe('');
-  view.rerender(<HarnessContext pressure={{projectedTokens:192865,contextWindow:1000000}} onCompact={async()=>{}}/>);
+  view.rerender(<HarnessContext pressure={{projectedTokens:192865,contextWindow:1000000}}/>);
   expect(view.container.querySelector('[aria-label*="19%"]')).not.toBeNull();
   fireEvent.click(view.getByRole('button',{name:'上下文占用 19%'}));
   expect(view.getByRole('dialog').textContent).toContain('192,865 tokens');
-  view.rerender(<HarnessContext pressure={{projectedTokens:810000,contextWindow:1000000}} onCompact={async()=>{}} compacting/>);
+  view.rerender(<HarnessContext pressure={{projectedTokens:810000,contextWindow:1000000}} compacting/>);
   expect(view.getByRole('button',{name:'上下文占用 81%'})).toBeDefined();
-  expect((view.getByRole('button',{name:'正在压缩上下文…'}) as HTMLButtonElement).disabled).toBe(true);
-  view.rerender(<HarnessContext pressure={{projectedTokens:120000,contextWindow:1000000}} onCompact={async()=>{}} refreshError="上下文信息暂未更新，正在重试。"/>);
+  expect(view.getByRole('status').textContent).toContain('正在自动压缩上下文');
+  view.rerender(<HarnessContext pressure={{projectedTokens:120000,contextWindow:1000000}} refreshError="上下文信息暂未更新，正在重试。"/>);
   expect(view.getByRole('button',{name:'上下文占用 12%'})).toBeDefined();
   expect(view.getByRole('dialog').textContent).toContain('120,000 tokens');
-  expect(view.getByRole('status').textContent).toContain('正在重试');cleanup();
+  expect(view.getByRole('status').textContent).toContain('正在重试');
+  view.rerender(<HarnessContext pressure={{projectedTokens:460799,contextWindow:512000}}/>);
+  expect(view.getByRole('button',{name:'上下文占用 89%'})).toBeDefined();
+  view.rerender(<HarnessContext pressure={{projectedTokens:460800,contextWindow:512000}}/>);
+  expect(view.getByRole('button',{name:'上下文占用 90%'})).toBeDefined();
+  cleanup();
 });
 
 
@@ -132,7 +137,7 @@ test('native tool tree preserves nested failures, escapes hostile arguments and 
 test('native InputBar and submit machine restore failed drafts, submit via Enter, stop and upload', async () => {
   const {default:HarnessComposer}=await import('../lib/dsh-ui/HarnessComposer');
   let sends:string[]=[],stops=0,uploads=0,fail=true;
-  const props={base:'/composer',seed:'待验证任务',running:false,uploading:false,attachments:[],onUpload:async()=>{uploads++;},onRemove:()=>{},onSend:async(text:string)=>{sends.push(text);if(fail)throw Error('受理失败');},onStop:async()=>{stops++;},onCompact:async()=>{}};
+  const props={base:'/composer',seed:'待验证任务',running:false,uploading:false,attachments:[],onUpload:async()=>{uploads++;},onRemove:()=>{},onSend:async(text:string)=>{sends.push(text);if(fail)throw Error('受理失败');},onStop:async()=>{stops++;}};
   const view=render(<HarnessComposer {...props}/>);
   try {
     const editor=view.container.querySelector('[data-composer-input]')!;
@@ -150,10 +155,9 @@ test('native InputBar and submit machine restore failed drafts, submit via Enter
   } finally {cleanup();}
 });
 
-test('composer keeps attachment, context ring and send inside the native card, with compaction in its popover', async () => {
+test('composer keeps attachment, context ring and send inside the native card, with automatic compaction status in its popover', async () => {
   const {default:HarnessComposer}=await import('../lib/dsh-ui/HarnessComposer');
-  let compacts=0;
-  const props={base:'/ring',seed:'',running:false,uploading:false,attachments:[],pressure:{projectedTokens:192865,contextWindow:1000000},onUpload:async()=>{},onRemove:()=>{},onSend:async()=>{},onStop:async()=>{},onCompact:async()=>{compacts++;}};
+  const props={base:'/ring',seed:'',running:false,uploading:false,attachments:[],pressure:{projectedTokens:192865,contextWindow:1000000},onUpload:async()=>{},onRemove:()=>{},onSend:async()=>{},onStop:async()=>{}};
   const view=render(<HarnessComposer {...props}/>);
   try {
     const card=view.container.querySelector('[data-composer-card]')!;
@@ -164,13 +168,13 @@ test('composer keeps attachment, context ring and send inside the native card, w
     expect(ring.querySelectorAll('circle')).toHaveLength(2);
     fireEvent.click(ring);
     expect(view.getByRole('dialog').textContent).toContain('192,865 tokens');
-    fireEvent.click(view.getByRole('button',{name:'压缩当前上下文'}));
-    await waitFor(()=>expect(compacts).toBe(1));
-    await waitFor(()=>expect(view.queryByRole('dialog')).toBeNull());
-    fireEvent.click(ring);fireEvent.keyDown(document,{key:'Escape'});
+    expect(view.getByRole('dialog').querySelector('button')).toBeNull();
+    fireEvent.keyDown(document,{key:'Escape'});
     expect(view.queryByRole('dialog')).toBeNull();
-    view.rerender(<HarnessComposer {...props} running={true}/>);fireEvent.click(ring);
-    expect((view.getByRole('button',{name:'任务结束后可压缩'}) as HTMLButtonElement).disabled).toBe(true);
+    view.rerender(<HarnessComposer {...props} running={true} pressure={{projectedTokens:78051,contextWindow:65536}}/>);
+    fireEvent.click(view.getByRole('button',{name:'上下文占用 119%'}));
+    expect(view.getByRole('dialog').textContent).toContain('达到 90% 时自动压缩');
+    expect(view.queryByRole('button',{name:'压缩当前上下文'})).toBeNull();
     expect(card.contains(view.getByRole('button',{name:'停止生成'}))).toBe(true);
   } finally {cleanup();}
 });
@@ -180,7 +184,7 @@ test('embedded DSH frame shares its scroll owner with sticky composer and render
   const {default:HarnessComposer}=await import('../lib/dsh-ui/HarnessComposer');
   const events=history();
   (events[3].data.data as any).name='mcp__draft_studio__web_search';
-  const composer=<HarnessComposer base="/embedded" seed="" running={false} uploading={false} attachments={[]} onUpload={async()=>{}} onRemove={()=>{}} onSend={async()=>{}} onStop={async()=>{}} onCompact={async()=>{}}/>;
+  const composer=<HarnessComposer base="/embedded" seed="" running={false} uploading={false} attachments={[]} onUpload={async()=>{}} onRemove={()=>{}} onSend={async()=>{}} onStop={async()=>{}}/>;
   const view=render(<div className="ds-shell"><section className="ds-conversation"><HarnessFrame composer={composer}><HarnessChat base="/embedded" events={events} running={false}/></HarnessFrame></section></div>);
   try {
     await waitFor(()=>expect(view.container.textContent).toContain('这是有证据的结论。'));
